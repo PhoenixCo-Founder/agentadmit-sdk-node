@@ -1,7 +1,75 @@
 /**
  * agentadmit/storage.ts
  * Abstract storage interface + MongoDB + Memory implementations.
+ *
+ * The MongoDB driver is an optional peer dependency: the app installs it only
+ * if it uses MongoDBStorage. Since 2.0.0 the SDK does not ship a driver of its
+ * own, so a driver flaw can no longer reach apps that do not use this backend.
  */
+
+/**
+ * Oldest MongoDB Node.js driver MongoDBStorage will run on. Every older driver
+ * is affected by at least one of: GHSA-qmhq-mh7j-xr7c (mongodb+srv:// SRV
+ * redirect, fixed in 7.8.0), CVE-2026-129929 (NUL in PLAIN credentials,
+ * fixed in 7.9.1), CVE-2026-129930 (credentials in errors and logs, fixed in 7.9.1).
+ */
+export const MIN_MONGODB_DRIVER_VERSION = '7.9.1';
+
+function parseVersion(version: string): [number, number, number] | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** True when `version` is at least MIN_MONGODB_DRIVER_VERSION. Unparseable = false. */
+export function isSupportedMongoDriverVersion(version: unknown): boolean {
+  if (typeof version !== 'string') return false;
+  const v = parseVersion(version);
+  const min = parseVersion(MIN_MONGODB_DRIVER_VERSION)!;
+  if (!v) return false;
+  for (let i = 0; i < 3; i++) {
+    if (v[i] !== min[i]) return v[i] > min[i];
+  }
+  return true;
+}
+
+/**
+ * Load the app's MongoDB driver, failing closed with a plain sentence when it
+ * is missing or too old. `load` is injectable for tests only.
+ */
+export function loadMongoDriver(
+  load: (id: string) => any = (id) => require(id),
+): { MongoClient: any; version: string } {
+  let driver: any;
+  let pkg: any;
+  try {
+    driver = load('mongodb');
+    pkg = load('mongodb/package.json');
+  } catch (err: any) {
+    const missing =
+      err?.code === 'MODULE_NOT_FOUND' && /['"]mongodb(\/package\.json)?['"]/.test(String(err?.message));
+    if (missing) {
+      throw new Error(
+        '[AgentAdmit] The MongoDB storage backend needs the MongoDB driver, which your app installs itself: ' +
+          `npm install mongodb@^7.10.0 (minimum ${MIN_MONGODB_DRIVER_VERSION}). ` +
+          'Apps that do not use MongoDB can set storage.backend to "memory" or pass their own StorageBackend.',
+      );
+    }
+    throw err;
+  }
+  const version = pkg?.version;
+  if (!isSupportedMongoDriverVersion(version)) {
+    throw new Error(
+      `[AgentAdmit] The installed MongoDB driver (${typeof version === 'string' ? version : 'unknown version'}) ` +
+        `is older than ${MIN_MONGODB_DRIVER_VERSION}, the oldest version the MongoDB storage backend runs on. ` +
+        'Older drivers are affected by GHSA-qmhq-mh7j-xr7c (mongodb+srv:// traffic can be redirected to another host) ' +
+        `and by credential-handling flaws fixed in 7.9.1. Upgrade with: npm install mongodb@^7.10.0`,
+    );
+  }
+  if (typeof driver?.MongoClient !== 'function') {
+    throw new Error('[AgentAdmit] The installed mongodb package does not export MongoClient.');
+  }
+  return { MongoClient: driver.MongoClient, version };
+}
 
 export interface StorageBackend {
   storeConnection(connection: Record<string, any>): Promise<void>;
@@ -20,6 +88,7 @@ export interface StorageBackend {
 }
 
 export class MongoDBStorage implements StorageBackend {
+  private client: any;
   private db: any;
   private connections: any;
   private auditLog: any;
@@ -33,10 +102,10 @@ export class MongoDBStorage implements StorageBackend {
     auditLogCollection: string,
     tokensCollection: string,
   ) {
-    // Lazy import to keep mongodb as optional peer dep
-    const { MongoClient } = require('mongodb');
-    const client = new MongoClient(uri);
-    this.db = client.db(database);
+    // The driver is an optional peer dependency, loaded only when this backend is used.
+    const { MongoClient } = loadMongoDriver();
+    this.client = new MongoClient(uri);
+    this.db = this.client.db(database);
     this.connections = this.db.collection(connectionsCollection);
     this.auditLog = this.db.collection(auditLogCollection);
     this.tokens = this.db.collection(tokensCollection);
@@ -48,6 +117,11 @@ export class MongoDBStorage implements StorageBackend {
     this.auditLog.createIndex({ user_id: 1, timestamp: -1 }).catch(() => {});
 
     console.log(`[AgentAdmit] MongoDB storage initialized: ${database}`);
+  }
+
+  /** Close the driver's connections (app shutdown, tests). */
+  async close(): Promise<void> {
+    await this.client.close();
   }
 
   setUsersCollection(name: string) {

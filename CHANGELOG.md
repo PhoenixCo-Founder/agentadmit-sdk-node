@@ -1,0 +1,26 @@
+# Changelog
+
+## 2.0.0 (2026-12-09)
+
+Security release. Upgrade from any 1.x version.
+
+### Breaking changes
+
+- **The MongoDB driver is no longer a dependency of this package.** `mongodb` moved from `dependencies` (pinned to 6.0.0) to an optional peer dependency (`>=7.9.1`). Apps that use the MongoDB storage backend install the driver themselves: `npm install mongodb@^7.10.0`. Apps on the `memory` backend or their own `StorageBackend` install nothing extra.
+- **Node.js 22 or newer** (`engines.node >=22.0.0`). Node.js 20 reached end of life on April 30, 2026; driver 7 itself needs 20.19 or newer.
+
+### Security
+
+- 1.x installed `mongodb@6.0.0`, which is affected by GHSA-qmhq-mh7j-xr7c (critical; a crafted SRV record could pass the same-domain check and send the driver to a host outside your domain; fixed in driver 7.8.0). The SDK now refuses to start the MongoDB backend with a driver older than 7.9.1, which also fixes CVE-2026-129929 (a NUL character in PLAIN credentials could change the authenticated identity) and CVE-2026-129930 (credentials from the connection string could appear in cleartext in errors and logs).
+- If you cannot upgrade yet: write the connection string as a plain `mongodb://` host list instead of `mongodb+srv://`, so the driver does not resolve SRV records.
+
+### Added
+
+- `MongoDBStorage.close()` closes the driver's connection.
+- `MIN_MONGODB_DRIVER_VERSION` export (`'7.9.1'`).
+- Clear errors when the driver is missing (names the install line) or too old (names the advisory).
+- Tests: `MemoryStorage` behavior and the driver loader (jest); every `StorageBackend` method against a real MongoDB server (`npm run test:mongodb`); CI runs Node 22, 24 and 26 and three clean-install shapes of the packed package.
+
+### Changed
+
+- The published package no longer includes the `tests/` and `integration/` folders.

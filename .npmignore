@@ -5,3 +5,5 @@ tsconfig.json
 .npmrc
 node_modules/
 *.tgz
+tests/
+integration/
