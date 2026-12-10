@@ -21,12 +21,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # engines.node is >=22.0.0: every Node line still supported upstream.
+        node: ['22', '24', '26']
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
 
       - name: Install dependencies
         run: npm ci --ignore-scripts --legacy-peer-deps
@@ -46,3 +50,56 @@ jobs:
           mkdir /tmp/smoke && cd /tmp/smoke && npm init -y
           npm install --ignore-scripts "$GITHUB_WORKSPACE"/agentadmit-sdk-*.tgz
           node -e "const s=require('@agentadmit/sdk'); if (typeof s.validateAgentToken!=='function'||typeof s.callerConsent!=='function') throw new Error('missing exports'); console.log('clean require OK')"
+
+      # Since 2.0.0 the MongoDB driver is an optional peer: the SDK ships no
+      # driver. Shape 1: no driver, memory backend works. Shape 2: no driver,
+      # mongodb backend fails closed with the install line, never a raw
+      # MODULE_NOT_FOUND.
+      - name: Clean-install smoke (no driver)
+        run: |
+          cd /tmp/smoke
+          test ! -d node_modules/mongodb || { echo "mongodb was installed with the SDK" >&2; exit 1; }
+          node -e "const s=require('@agentadmit/sdk'); if (!(s.createStorage({storage:{backend:'memory'}}) instanceof s.MemoryStorage)) throw new Error('memory backend'); console.log('memory backend OK')"
+          node -e "const s=require('@agentadmit/sdk'); try { s.createStorage({storage:{backend:'mongodb',uri:'mongodb://127.0.0.1:1',database:'x'}}); } catch (e) { if (!/needs the MongoDB driver.*npm install mongodb/.test(e.message)) throw e; console.log('no-driver error OK'); process.exit(0); } throw new Error('mongodb backend started without a driver');"
+
+  mongodb:
+    # MongoDBStorage against a real MongoDB, plus the clean-install shapes that
+    # need a driver. Image pinned by digest (mongo:8.0, read 2026-12-09).
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      MONGODB_TEST_URI: mongodb://127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --legacy-peer-deps
+
+      - name: Build
+        run: npm run build
+
+      - name: MongoDBStorage integration tests (real MongoDB)
+        run: npm run test:mongodb
+
+      # Shape 3: the app installs a supported driver; the packed SDK uses it.
+      # Then an old driver is refused with the advisory named.
+      - name: Clean-install smoke (driver installed by the app)
+        run: |
+          npm pack
+          mkdir /tmp/smoke-db && cd /tmp/smoke-db && npm init -y
+          npm install --ignore-scripts "$GITHUB_WORKSPACE"/agentadmit-sdk-*.tgz mongodb@7.10.0
+          node -e "const s=require('@agentadmit/sdk'); const st=s.createStorage({storage:{backend:'mongodb',uri:process.env.MONGODB_TEST_URI,database:'smoke'}}); st.storeConnection({connection_id:'c1',user_id:'u1',status:'active'}).then(()=>st.getActiveConnection('c1')).then(c=>{ if(!c) throw new Error('round trip'); console.log('driver 7.10.0 OK'); return st.close(); })"
+          # npm itself refuses this (ERESOLVE against the peer range); force it to prove the runtime check.
+          npm install --ignore-scripts --legacy-peer-deps mongodb@6.22.0
+          node -e "const s=require('@agentadmit/sdk'); try { s.createStorage({storage:{backend:'mongodb',uri:'mongodb://127.0.0.1:1',database:'x'}}); } catch (e) { if (!/older than 7\.9\.1.*GHSA-qmhq-mh7j-xr7c/.test(e.message)) throw e; console.log('old driver refused OK'); process.exit(0); } throw new Error('old driver accepted');"

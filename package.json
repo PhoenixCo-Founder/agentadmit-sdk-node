@@ -1,20 +1,23 @@
 {
   "name": "@agentadmit/sdk",
-  "version": "1.15.0",
+  "version": "2.0.0",
   "description": "AgentAdmit SDK: user-mediated AI agent authorization for Node.js apps",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
     "test": "jest",
     "smoke": "node -e \"const sdk = require('./dist/index.js'); if (typeof sdk.createAgentAdmitRouter !== 'function' || typeof sdk.validateAgentToken !== 'function') throw new Error('built entry is missing exports');\"",
-    "prepack": "npm run build && npm run smoke"
+    "prepack": "npm run build && npm run smoke",
+    "test:mongodb": "node --test integration/mongodb-storage.test.js"
   },
   "dependencies": {
     "js-yaml": "4.3.2",
-    "jsonwebtoken": "9.0.0",
-    "mongodb": "6.0.0"
+    "jsonwebtoken": "9.0.0"
   },
   "devDependencies": {
     "@types/express": "4.17.0",
@@ -24,14 +27,19 @@
     "@types/node": "22.19.20",
     "express": "^4.22.2",
     "jest": "29.0.0",
+    "mongodb": "7.10.0",
     "ts-jest": "29.0.0",
     "typescript": "5.9.3"
   },
   "peerDependencies": {
-    "express": ">=4.0.0"
+    "express": ">=4.0.0",
+    "mongodb": ">=7.9.1"
   },
   "peerDependenciesMeta": {
     "express": {
+      "optional": true
+    },
+    "mongodb": {
       "optional": true
     }
   },

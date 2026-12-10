@@ -9,7 +9,7 @@ export type { AgentAdmitConfig, ScopeDefinition, DurationOption, TierDefinition,
 
 export { generateKeyPair, loadPrivateKey, loadPublicKey } from './keys';
 
-export { StorageBackend, MongoDBStorage, MemoryStorage, createStorage } from './storage';
+export { StorageBackend, MongoDBStorage, MemoryStorage, createStorage, MIN_MONGODB_DRIVER_VERSION } from './storage';
 
 export {
   validateAgentToken,
