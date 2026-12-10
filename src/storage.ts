@@ -11,7 +11,7 @@
  * Oldest MongoDB Node.js driver MongoDBStorage will run on. Every older driver
  * is affected by at least one of: GHSA-qmhq-mh7j-xr7c (mongodb+srv:// SRV
  * redirect, fixed in 7.8.0), CVE-2026-129929 (NUL in PLAIN credentials,
- * fixed in 7.9.1), credentials in error messages (fixed in 7.9.1).
+ * fixed in 7.9.1), CVE-2026-129930 (credentials in errors and logs, fixed in 7.9.1).
  */
 export const MIN_MONGODB_DRIVER_VERSION = '7.9.1';
 

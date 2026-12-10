@@ -13,6 +13,8 @@ User-mediated AI agent authorization. Plug-and-play for Express and Next.js.
 npm install @agentadmit/sdk
 ```
 
+Requires Node.js 22 or newer. If you use the MongoDB storage backend (the default in `agentadmit.yaml`), install the MongoDB driver yourself as well: `npm install mongodb@^7.10.0` (see Storage below).
+
 Create an `agentadmit.yaml` file to define your scopes (see Configuration below), then add to your Express app:
 
 ```javascript
@@ -42,6 +44,31 @@ app.get('/api/orders', requireScopeIfAgent('read:orders'), (req, res) => {
   res.json({ orders: getOrdersForUser(user.user_id) });
 });
 ```
+
+## Storage
+
+The SDK keeps its local state (connections, audit log, tokens) in a storage backend you choose in `agentadmit.yaml`:
+
+```yaml
+storage:
+  backend: mongodb        # or: memory
+  uri: mongodb://localhost:27017
+  database: agentadmit
+```
+
+- **`mongodb`** (the default): the MongoDB driver is a peer dependency that your app installs, not a dependency of this package. Install it with `npm install mongodb@^7.10.0`. The SDK accepts driver 7.9.1 or newer and refuses to start the backend with an older one, because older drivers carry known security flaws (GHSA-qmhq-mh7j-xr7c, fixed in 7.8.0; CVE-2026-129929 and CVE-2026-129930, fixed in 7.9.1). If the driver is missing or too old, `createStorage` throws an error that names the install line. `MongoDBStorage` has a `close()` method; call it on shutdown to close the driver's connection.
+- **`memory`**: keeps everything in the process. For tests and local development only; state is lost on restart.
+- **Your own backend**: implement the exported `StorageBackend` interface and pass the instance to `setStorage` and `createAgentAdmitRouter`.
+
+### Upgrading from 1.x
+
+Version 2.0.0 no longer installs the MongoDB driver for you. 1.x shipped driver 6.0.0, which is affected by GHSA-qmhq-mh7j-xr7c. To upgrade:
+
+1. Use Node.js 22 or newer.
+2. `npm install @agentadmit/sdk@^2.0.0`
+3. If your `agentadmit.yaml` uses `backend: mongodb` (or leaves `storage` out, since `mongodb` is the default): `npm install mongodb@^7.10.0`.
+
+Nothing else in the SDK's API changed. If you cannot upgrade right away, write your MongoDB connection string as a plain `mongodb://` host list instead of `mongodb+srv://`, so the driver does not resolve SRV records; then upgrade as soon as you can.
 
 ## Next.js API Routes
 
