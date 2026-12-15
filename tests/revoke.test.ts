@@ -42,6 +42,7 @@ describe('DELETE /connections/:id — hosted revoke must succeed before claiming
   let server: ReturnType<express.Express['listen']>;
   let baseUrl: string;
   let hostedStatus = 200;
+  let hostedBody: Record<string, unknown> | null = null;
   const realFetch = global.fetch;
 
   const stubStorage: any = {
@@ -62,7 +63,7 @@ describe('DELETE /connections/:id — hosted revoke must succeed before claiming
 
     global.fetch = jest.fn(async (url: any, init?: any) => {
       if (String(url).startsWith(HOSTED_URL)) {
-        return new Response(JSON.stringify({ ok: hostedStatus < 300 }), {
+        return new Response(JSON.stringify(hostedBody ?? { ok: hostedStatus < 300 }), {
           status: hostedStatus,
           headers: { 'content-type': 'application/json' },
         });
@@ -91,6 +92,7 @@ describe('DELETE /connections/:id — hosted revoke must succeed before claiming
 
   beforeEach(() => {
     jest.clearAllMocks();
+    hostedBody = null;
     stubStorage.getConnection.mockResolvedValue({
       connection_id: 'conn_1',
       user_id: 'u1',
@@ -132,5 +134,34 @@ describe('DELETE /connections/:id — hosted revoke must succeed before claiming
     expect(res.status).toBe(200);
     expect(body.revoked).toBe(true);
     expect(stubStorage.revokeConnection).toHaveBeenCalledWith('conn_1');
+  });
+
+  it('passes the signed revocation receipt from the hosted answer to the person', async () => {
+    hostedStatus = 200;
+    hostedBody = { ok: true, revoked: true, revocation_receipt: 'aaa.bbb.ccc', other: 'not passed' };
+    const res = await revoke();
+    const body = (await res.json()) as Record<string, any>;
+
+    expect(res.status).toBe(200);
+    expect(body).toEqual({ revoked: true, connection_id: 'conn_1', revocation_receipt: 'aaa.bbb.ccc' });
+  });
+
+  it('passes revocation_receipt_unavailable when the hosted service issued no receipt', async () => {
+    hostedStatus = 200;
+    hostedBody = { ok: true, revoked: true, revocation_receipt_unavailable: 'ledger_write_failed' };
+    const body = (await (await revoke()).json()) as Record<string, any>;
+
+    expect(body.revocation_receipt).toBeUndefined();
+    expect(body.revocation_receipt_unavailable).toBe('ledger_write_failed');
+  });
+
+  it('adds no receipt field when the hosted answer has none, or on a hosted 404', async () => {
+    hostedStatus = 200;
+    hostedBody = { ok: true, revocation_receipt: { not: 'a string' } };
+    expect(await (await revoke()).json()).toEqual({ revoked: true, connection_id: 'conn_1' });
+
+    hostedStatus = 404;
+    hostedBody = { error: 'not_found', revocation_receipt: 'should.not.pass' };
+    expect(await (await revoke()).json()).toEqual({ revoked: true, connection_id: 'conn_1' });
   });
 });

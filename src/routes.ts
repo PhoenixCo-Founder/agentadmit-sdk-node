@@ -92,6 +92,21 @@ async function callHostedService(
   return { status: resp.status, data };
 }
 
+/**
+ * The signed revocation receipt fields of a hosted revoke answer, and only
+ * those: `revocation_receipt` (a compact JWS) or `revocation_receipt_unavailable`
+ * (why none was issued). Non-string values are dropped, never passed on.
+ */
+function pickReceiptFields(data: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (data && typeof data === 'object') {
+    for (const key of ['revocation_receipt', 'revocation_receipt_unavailable']) {
+      if (typeof data[key] === 'string' && data[key]) out[key] = data[key];
+    }
+  }
+  return out;
+}
+
 function tokenMintPresenceErrorResponse(err: any): { status: number; data: Record<string, any> } {
   const status = Number.isInteger(err?.statusCode)
     ? err.statusCode
@@ -385,11 +400,17 @@ export function createAgentAdmitRouter(options: RouterOptions): { wellknownRoute
       // happens. If this fails, the agent's token still verifies, so
       // reporting revoked:true would be false comfort. 404 means the hosted
       // service has no such connection — nothing to revoke there, proceed.
+      // The hosted revoke answer carries a signed record of when the app
+      // revoked the agent's access (`revocation_receipt`), or a field saying
+      // why none was issued (`revocation_receipt_unavailable`). Both are
+      // passed to the person unchanged; absent fields stay absent.
+      let receiptFields: Record<string, unknown> = {};
       try {
         const { status, data } = await callHostedService('/api/v1/revoke', {
           connection_id: req.params.connectionId,
           reason: 'user_requested',
         });
+        if (status >= 200 && status < 300) receiptFields = pickReceiptFields(data);
         if (!(status >= 200 && status < 300) && status !== 404) {
           console.error('[AgentAdmit] Hosted revoke failed:', status, data);
           return res.status(502).json({
@@ -408,7 +429,7 @@ export function createAgentAdmitRouter(options: RouterOptions): { wellknownRoute
       }
 
       await storage.revokeConnection(req.params.connectionId);
-      res.json({ revoked: true, connection_id: req.params.connectionId });
+      res.json({ revoked: true, connection_id: req.params.connectionId, ...receiptFields });
     } catch {
       res.status(500).json({ error: 'server_error' });
     }
