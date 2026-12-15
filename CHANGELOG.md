@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.0 (2026-12-15)
+
+### Added
+
+- The router's `DELETE /connections/:id` now passes `revocation_receipt` (a signed record of when the app revoked the agent's access) and `revocation_receipt_unavailable` through from the hosted answer, when the hosted service returns them. The receipt can be checked with the public verifier in `PhoenixCo-Founder/agentadmit-verifiers` (`verify-revocation-receipt.mjs`). It is not proof the agent stopped: a call already past verification when the revoke lands still finishes. Nothing else in the answer changes.
+
 ## 2.0.0 (2026-12-09)
 
 Security release. Upgrade from any 1.x version.
