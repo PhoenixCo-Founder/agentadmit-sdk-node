@@ -184,6 +184,68 @@ describe('a failing option fails the call', () => {
     }
   });
 
+  it('a plain value applies without a request, and reaches the verify body', async () => {
+    const t = requestTelemetry(undefined, 'write:payments', { actionMoney: { amount: '50.00', currency: 'USD', payee: 'Alex' } });
+    expect(t).toEqual({ scope_used: 'write:payments', action_amount: '50.00', action_currency: 'USD', action_payee: 'Alex' });
+    const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+    await validateAgentToken('ag_at_x', t);
+    const sent = sentBody(fetchMock);
+    expect([sent.action_amount, sent.action_currency, sent.action_payee]).toEqual(['50.00', 'USD', 'Alex']);
+    expect(requestTelemetry(undefined, undefined, { actionMoney: { amount: '1', currency: 'X' } })?.action_amount).toBe('1');
+  });
+
+  it('a function with no request fails, never drops the money', () => {
+    let caught: any;
+    try { requestTelemetry(undefined, 'write:payments', { actionMoney: () => ({ amount: '50.00', currency: 'USD' }) }); } catch (e) { caught = e; }
+    expect(caught).toBeInstanceOf(ActionMoneyOptionError);
+    expect(caught.reason).toBe('no_request');
+  });
+
+  it.each([
+    ['a throwing amount getter', () => ({ get amount() { throw new Error('SECRET invoice'); }, currency: 'USD' })],
+    ['a throwing payee getter', () => ({ amount: '50.00', currency: 'USD', get payee() { throw new Error('SECRET'); } })],
+  ])('%s is the fixed 500 in both middlewares', async (_label, fn) => {
+    for (const mw of [requireScope, requireScopeIfAgent]) {
+      const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+      const res = fakeRes();
+      const next = jest.fn();
+      await mw('write:payments', { actionMoney: fn as any })(fakeReq(), res, next);
+      expect(res.statusCode).toBe(500);
+      expect(JSON.stringify(res.body)).not.toContain('SECRET');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a throwing actionMoney getter on the options object is the fixed 500', async () => {
+    const opts: any = { get actionMoney() { throw new Error('SECRET'); } };
+    const res = fakeRes();
+    await requireScope('write:payments', opts)(fakeReq(), res, jest.fn());
+    expect(res.statusCode).toBe(500);
+    expect(JSON.stringify(res.body)).not.toContain('SECRET');
+  });
+
+  it.each([
+    ['method references for amount and currency', { amount: () => '50.00', currency: () => 'USD' }],
+    ['a function payee', { amount: '50.00', currency: 'USD', payee: () => 'Alex' }],
+    ['a non-finite amount', { amount: Number.NaN, currency: 'USD' }],
+    ['a bigint amount', { amount: BigInt(50), currency: 'USD' }],
+    ['an object currency', { amount: '50.00', currency: { code: 'USD' } }],
+  ])('%s fails before verify (bad_value)', async (_label, money) => {
+    for (const mw of [requireScope, requireScopeIfAgent]) {
+      const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+      const res = fakeRes();
+      const next = jest.fn();
+      await mw('write:payments', { actionMoney: money as any })(fakeReq(), res, next);
+      expect(res.statusCode).toBe(500);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    }
+    let caught: any;
+    try { requestTelemetry(fakeReq(), 'write:payments', { actionMoney: money as any }); } catch (e) { caught = e; }
+    expect(caught.reason).toBe('bad_value');
+  });
+
   it('a value that is not an object fails the call', async () => {
     expect(() => requestTelemetry(fakeReq(), 'write:payments', { actionMoney: (() => '50.00 USD') as any }))
       .toThrow(ActionMoneyOptionError);

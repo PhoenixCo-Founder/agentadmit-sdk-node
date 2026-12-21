@@ -330,8 +330,9 @@ app.post(
 - Return `undefined` for an action without money. Anything else that is not
   an object with an amount and a currency fails the call with
   `ActionMoneyOptionError` (HTTP 500 from `requireScope`), and the call is not
-  sent: a function that throws, an `async` function (the SDK does not wait
-  for it), `null`, or an object without `amount` or `currency`. Unlike a
+  sent: a function that throws (also from a getter), an `async` function (the
+  SDK does not wait for it), `null`, an object without `amount` or
+  `currency`, or a value JSON would drop or change (a function, for example). Unlike a
   summary, the money is not left out silently. The answer to the agent is a
   fixed sentence; the exception from your function is on the error's `cause`.
 - On the retry, give the same three values: a retry whose values differ is
@@ -479,7 +480,7 @@ The AgentAdmit Node.js SDK runs server-side and does not interact with app store
 - Manages connection lifecycle (create, revoke, audit) using your configured storage backend
 
 ### What the SDK does NOT do
-- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text and the `actionMoney` amount, currency and payee, which can name a person (the payee) and are sent to the hosted verify call as given
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text (trimmed and cut to 200 characters) and the `actionMoney` amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics - network calls occur only during active token validation
 - Does not maintain its own persistent storage - local state (connections, audit log) lives in the storage backend you configure
 

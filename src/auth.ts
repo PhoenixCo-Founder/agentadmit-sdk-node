@@ -519,13 +519,77 @@ export function requestDigest(req: Request): string | undefined {
   return `sha256:${createHash('sha256').update(serialized, 'utf8').digest('hex')}`;
 }
 
+type ActionMoneyFailure = 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
+
+/**
+ * Read the `actionMoney` option once, inside one protected step (2.2.0).
+ * Every read of app code (the option itself, the function call, each
+ * member, getters included) happens inside the try, so an app exception
+ * becomes the fixed `ActionMoneyOptionError` with the exception on `cause`.
+ * A member value is kept only if JSON sends it unchanged (a string, a
+ * finite number or a boolean; the hosted service refuses all but the
+ * string with 400 invalid_fields); anything JSON would drop or change fails
+ * the call before verify is called.
+ */
+function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, options: ScopeOptions | undefined): void {
+  let amount: unknown;
+  let currency: unknown;
+  let payee: unknown;
+  let failure: ActionMoneyFailure | null = null;
+  try {
+    const option = options?.actionMoney;
+    if (option === undefined) return;
+    let money: unknown;
+    if (typeof option === 'function') {
+      if (!req) {
+        failure = 'no_request';
+      } else {
+        money = option(req);
+      }
+    } else {
+      money = option;
+    }
+    if (failure === null) {
+      // Only undefined means "this action has no money".
+      if (money === undefined) return;
+      if (money !== null && (typeof money === 'object' || typeof money === 'function') && typeof (money as any).then === 'function') {
+        // Keep a rejected Promise from going unhandled.
+        Promise.resolve(money).catch(() => undefined);
+        failure = 'async';
+      } else if (money === null || typeof money !== 'object' || Array.isArray(money)) {
+        failure = 'not_object';
+      } else {
+        const m = money as Record<string, unknown>;
+        amount = m.amount;
+        currency = m.currency;
+        payee = m.payee;
+      }
+    }
+  } catch (err) {
+    throw new ActionMoneyOptionError('threw', err);
+  }
+  if (failure !== null) throw new ActionMoneyOptionError(failure);
+  if (amount === undefined || amount === null || currency === undefined || currency === null) {
+    throw new ActionMoneyOptionError('missing');
+  }
+  const sentAsIs = (v: unknown) => typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+  if (!sentAsIs(amount) || !sentAsIs(currency) || (payee !== undefined && payee !== null && !sentAsIs(payee))) {
+    throw new ActionMoneyOptionError('bad_value');
+  }
+  // Passed as given (no trim, no slice, no conversion); the hosted service
+  // judges the form. A payee that is undefined or null is left out.
+  telemetry.action_amount = amount as string;
+  telemetry.action_currency = currency as string;
+  if (payee !== undefined && payee !== null) telemetry.action_payee = payee as string;
+}
+
 /** Build telemetry from an Express request (+ optional enforced scope). */
 export function requestTelemetry(
   req: Request | undefined,
   scope?: string,
   options?: ScopeOptions,
 ): VerifyTelemetry | undefined {
-  if (!req && !scope) return undefined;
+  if (!req && !scope && options?.actionMoney === undefined) return undefined;
   const telemetry: VerifyTelemetry = {};
   if (scope) telemetry.scope_used = scope;
   if (req) {
@@ -555,39 +619,9 @@ export function requestTelemetry(
         telemetry.action_summary = summary.trim().slice(0, SUMMARY_MAX);
       }
     }
-    if (options?.actionMoney !== undefined) {
-      let money: unknown;
-      try {
-        money = typeof options.actionMoney === 'function' ? options.actionMoney(req) : options.actionMoney;
-      } catch (err) {
-        // The app's exception text stays on `cause`, never in the answer.
-        throw new ActionMoneyOptionError('threw', err);
-      }
-      // Only undefined means "this action has no money". A Promise (an async
-      // function), null, a non-object or an object without a string-or-other
-      // value for both amount and currency fails the call: sending it without
-      // the money would look like an action that has none.
-      if (money !== undefined) {
-        if (money !== null && typeof (money as any).then === 'function') {
-          // Keep a rejected Promise from going unhandled.
-          Promise.resolve(money).catch(() => undefined);
-          throw new ActionMoneyOptionError('async');
-        }
-        if (money === null || typeof money !== 'object' || Array.isArray(money)) {
-          throw new ActionMoneyOptionError('not_object');
-        }
-        const m = money as Record<string, unknown>;
-        if (m.amount === undefined || m.amount === null || m.currency === undefined || m.currency === null) {
-          throw new ActionMoneyOptionError('missing');
-        }
-        // Passed as given (no trim, no slice, no conversion); the hosted
-        // service judges the form. A payee that is undefined or null is left out.
-        telemetry.action_amount = m.amount as string;
-        telemetry.action_currency = m.currency as string;
-        if (m.payee !== undefined && m.payee !== null) telemetry.action_payee = m.payee as string;
-      }
-    }
   }
+  // Outside `if (req)`: a plain value applies without a request too (2.2.0).
+  applyActionMoney(telemetry, req, options);
   return telemetry;
 }
 

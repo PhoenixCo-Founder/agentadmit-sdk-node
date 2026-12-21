@@ -199,8 +199,8 @@ export class ActionFieldsRejectedError extends Error {
  * `requireScope` answers it with HTTP 500 `server_error`.
  */
 export class ActionMoneyOptionError extends Error {
-  /** Why: 'threw', 'async', 'not_object' or 'missing' (amount or currency). */
-  readonly reason: 'threw' | 'async' | 'not_object' | 'missing';
+  /** Why: 'threw', 'async', 'not_object', 'missing' (amount or currency), 'no_request' (a function with no request to call it on) or 'bad_value' (a value JSON would drop or change). */
+  readonly reason: 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
   /** The app's own exception when `reason` is 'threw'. */
   readonly cause?: unknown;
 
@@ -209,7 +209,7 @@ export class ActionMoneyOptionError extends Error {
    * (which can hold invoice or customer details) never reaches the agent;
    * that exception is kept on `cause` for the app's own logs.
    */
-  constructor(reason: 'threw' | 'async' | 'not_object' | 'missing', cause?: unknown) {
+  constructor(reason: 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value', cause?: unknown) {
     super(ACTION_MONEY_OPTION_MESSAGES[reason]);
     this.name = 'ActionMoneyOptionError';
     this.reason = reason;
@@ -222,4 +222,6 @@ const ACTION_MONEY_OPTION_MESSAGES = {
   async: 'The app gave the amount for this action from an async function, which the SDK does not wait for, so the call was not sent.',
   not_object: 'The app gave the amount for this action in a shape the SDK does not accept, so the call was not sent.',
   missing: 'The app gave the money of this action without an amount or a currency, so the call was not sent.',
+  no_request: 'The app gave the amount for this action as a function, but there was no request to call it on, so the call was not sent.',
+  bad_value: 'The app gave an amount, currency or payee of a kind that cannot be sent unchanged, so the call was not sent.',
 } as const;
