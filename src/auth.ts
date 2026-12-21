@@ -3,6 +3,7 @@
  * Token validation, scope enforcement, and audit logging for Express.
  */
 
+import { types as utilTypes } from 'util';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { getConfig } from './config';
@@ -292,9 +293,15 @@ async function introspectWithRetry(
   const actionAmount = telemetry?.action_amount;
   const actionCurrency = telemetry?.action_currency;
   const actionPayee = telemetry?.action_payee;
-  if (actionAmount !== undefined) body.action_amount = actionAmount;
-  if (actionCurrency !== undefined) body.action_currency = actionCurrency;
-  if (actionPayee !== undefined) body.action_payee = actionPayee;
+  // The shared wire boundary (also for callers that build telemetry
+  // themselves): a value JSON would drop or change is refused before any
+  // request, never sent as an action without money. null = not sent.
+  for (const v of [actionAmount, actionCurrency, actionPayee]) {
+    if (v !== undefined && v !== null && !jsonKeepsValue(v)) throw new ActionMoneyOptionError('bad_value');
+  }
+  if (actionAmount !== undefined && actionAmount !== null) body.action_amount = actionAmount;
+  if (actionCurrency !== undefined && actionCurrency !== null) body.action_currency = actionCurrency;
+  if (actionPayee !== undefined && actionPayee !== null) body.action_payee = actionPayee;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let response: globalThis.Response;
@@ -524,6 +531,16 @@ export function requestDigest(req: Request): string | undefined {
   return `sha256:${createHash('sha256').update(serialized, 'utf8').digest('hex')}`;
 }
 
+/** A value JSON sends unchanged: a string, a finite number or a boolean (2.2.0). */
+function jsonKeepsValue(v: unknown): boolean {
+  return typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+}
+
+/** Has a callable `then`, read without calling it. */
+function isThenable(v: unknown): boolean {
+  return v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as any).then === 'function';
+}
+
 type ActionMoneyFailure = 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
 
 /**
@@ -557,9 +574,10 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
     if (failure === null) {
       // Only undefined means "this action has no money".
       if (money === undefined) return;
-      if (money !== null && (typeof money === 'object' || typeof money === 'function') && typeof (money as any).then === 'function') {
-        // Keep a rejected Promise from going unhandled.
-        Promise.resolve(money).catch(() => undefined);
+      if (isThenable(money)) {
+        // Refused without calling its `then`; a real Promise gets a
+        // rejection handler so it cannot go unhandled.
+        if (utilTypes.isPromise(money)) (money as Promise<unknown>).catch(() => undefined);
         failure = 'async';
       } else if (money === null || typeof money !== 'object' || Array.isArray(money)) {
         failure = 'not_object';
@@ -568,9 +586,7 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
         // Each member read once; a Promise member gets a rejection handler
         // at once (it fails below as bad_value) so it cannot go unhandled.
         const settle = (v: unknown): unknown => {
-          if (v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as any).then === 'function') {
-            Promise.resolve(v).catch(() => undefined);
-          }
+          if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
           return v;
         };
         amount = settle(m.amount);
@@ -585,8 +601,7 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
   if (amount === undefined || amount === null || currency === undefined || currency === null) {
     throw new ActionMoneyOptionError('missing');
   }
-  const sentAsIs = (v: unknown) => typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
-  if (!sentAsIs(amount) || !sentAsIs(currency) || (payee !== undefined && payee !== null && !sentAsIs(payee))) {
+  if (!jsonKeepsValue(amount) || !jsonKeepsValue(currency) || (payee !== undefined && payee !== null && !jsonKeepsValue(payee))) {
     throw new ActionMoneyOptionError('bad_value');
   }
   // Passed as given (no trim, no slice, no conversion); the hosted service
