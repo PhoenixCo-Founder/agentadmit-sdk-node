@@ -297,6 +297,10 @@ async function introspectWithRetry(
   // themselves): a value JSON would drop or change is refused before any
   // request, never sent as an action without money. null = not sent.
   for (const v of [actionAmount, actionCurrency, actionPayee]) {
+    // A real Promise gets a rejection handler before it is refused.
+    if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
+  }
+  for (const v of [actionAmount, actionCurrency, actionPayee]) {
     if (v !== undefined && v !== null && !jsonKeepsValue(v)) throw new ActionMoneyOptionError('bad_value');
   }
   if (actionAmount !== undefined && actionAmount !== null) body.action_amount = actionAmount;

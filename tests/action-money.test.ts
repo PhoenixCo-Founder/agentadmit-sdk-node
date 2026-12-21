@@ -273,6 +273,25 @@ describe('a failing option fails the call', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each(['action_amount', 'action_currency', 'action_payee'])('a rejected Promise as direct %s is refused and handled', async (field) => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown) => { unhandled.push(r); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+      const telemetry: any = { scope_used: 'write:payments', action_amount: '50.00', action_currency: 'USD' };
+      telemetry[field] = Promise.reject(new Error('SECRET'));
+      const err = await validateAgentToken('ag_at_x', telemetry).catch((e) => e);
+      expect(err.reason).toBe('bad_value');
+      expect(fetchMock).not.toHaveBeenCalled();
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('a lazy thenable is refused without calling its then', async () => {
     let calls = 0;
     const lazy = { then: () => { calls += 1; } };
