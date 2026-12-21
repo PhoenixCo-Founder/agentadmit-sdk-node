@@ -288,6 +288,58 @@ Notes:
 }
 ```
 
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the SDK the amount, its
+currency and the payee with `actionMoney`, next to `actionSummary`. The SDK
+sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. A call that is not a payment gives no `actionMoney`, and
+nothing about it changes.
+
+```ts
+import { requireScope } from '@agentadmit/sdk';
+
+app.post(
+  '/api/payments',
+  requireScope('write:payments', {
+    actionSummary: 'Pay Alex for the March invoice',
+    actionMoney: (req) => ({
+      amount: req.body.amount_text, // "50.00"
+      currency: req.body.currency,  // "USD"
+      payee: req.body.payee_name,   // "Alex Rivera" (optional)
+    }),
+  }),
+  handler,
+);
+```
+
+- Each value is a string in one accepted form, and the SDK sends it exactly
+  as you give it: nothing is trimmed, re-cased, rounded or converted. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  The App Owner Guide ("Amount, currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. `validateAgentToken` throws `ActionFieldsRejectedError`
+  (`invalidFields`, `description`), and `requireScope` answers the agent with
+  HTTP 500 `server_error` naming the field: it is your app's value, not the
+  agent's token.
+- If your `actionMoney` function throws or gives something other than an
+  object, the call fails with `ActionMoneyOptionError` (HTTP 500 from
+  `requireScope`) and is not sent. Unlike a summary, the money is not left
+  out silently. Return `undefined` for an action without money.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks carry `amount`, `currency` and
+  `payee` when the action has them, and are unchanged when it has none.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
+
 ### Confirm each time: when the user has no passkey yet
 
 A confirmation needs a passkey the user already has for your app. A user who

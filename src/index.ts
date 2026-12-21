@@ -32,7 +32,7 @@ export {
   reportOutcome,
 } from './auth';
 export type { DesignatedAgent, AgentReported } from './auth';
-export type { AgentContext, VerifyErrorCode, VerifyActive, VerifyInactive, PresenceInfo, VerifyTelemetry, ScopeOptions, ActionConfirmationConsumed, ConsumedReceipt, Outcome, StatusClass, OutcomeReport } from './auth';
+export type { AgentContext, VerifyErrorCode, VerifyActive, VerifyInactive, PresenceInfo, VerifyTelemetry, ScopeOptions, ActionMoney, ActionConfirmationConsumed, ConsumedReceipt, Outcome, StatusClass, OutcomeReport } from './auth';
 
 export { checkConsent, CALLER_CLASSES } from './consent';
 export type { CallerClass, ConsentVerdict, ConsentSource, CheckConsentOptions } from './consent';
@@ -55,7 +55,7 @@ export type { RouterOptions } from './routes';
 export { AppAttestedPresence } from './appAttestedPresence';
 export type { AppAttestedPresenceWire } from './appAttestedPresence';
 
-export { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError } from './errors';
+export { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError, ActionFieldsRejectedError, ActionMoneyOptionError } from './errors';
 export type { ActionConfirmation, ActionDecline } from './errors';
 
 export { createOwnerLink } from './ownerLink';

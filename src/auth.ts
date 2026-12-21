@@ -9,7 +9,7 @@ import { getConfig } from './config';
 import { loadPublicKey } from './keys';
 import { StorageBackend } from './storage';
 import { createHash } from 'crypto';
-import { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError, type ActionConfirmation, type ActionDecline } from './errors';
+import { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError, ActionFieldsRejectedError, ActionMoneyOptionError, type ActionConfirmation, type ActionDecline } from './errors';
 import type { ConsentVerdict } from './consent';
 
 let _storage: StorageBackend | null = null;
@@ -277,7 +277,7 @@ async function introspectWithRetry(
   // Per-call audit telemetry (1.10.0): the exercised scope and the inbound
   // endpoint/method ride the verify call so the hosted audit log records
   // what THIS call did — omitted entirely when unknown, never null.
-  const body: Record<string, string | boolean> = { token };
+  const body: Record<string, unknown> = { token };
   if (telemetry?.scope_used) body.scope_used = telemetry.scope_used;
   if (telemetry?.endpoint) body.endpoint = telemetry.endpoint;
   if (telemetry?.method) body.method = telemetry.method;
@@ -285,6 +285,11 @@ async function introspectWithRetry(
   if (telemetry?.action_attestation_id) body.action_attestation_id = telemetry.action_attestation_id;
   if (telemetry?.request_digest) body.request_digest = telemetry.request_digest;
   if (telemetry?.action_summary) body.action_summary = telemetry.action_summary;
+  // Amount, currency and payee (2.2.0): sent exactly as the app gave them;
+  // the hosted service judges the form and answers 400 invalid_fields.
+  if (telemetry?.action_amount !== undefined) body.action_amount = telemetry.action_amount;
+  if (telemetry?.action_currency !== undefined) body.action_currency = telemetry.action_currency;
+  if (telemetry?.action_payee !== undefined) body.action_payee = telemetry.action_payee;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let response: globalThis.Response;
@@ -374,6 +379,30 @@ export interface VerifyTelemetry {
   /** App-supplied plain-language description of the action shown to the
    * human on the hosted page and committed into the signature. */
   action_summary?: string;
+  /**
+   * Amount, currency and payee of THIS action (2.2.0), as the app gave
+   * them. Sent unchanged as `action_amount` / `action_currency` /
+   * `action_payee`; the hosted service shows them on the confirmation page
+   * and commits them into the passkey signature.
+   */
+  action_amount?: string;
+  action_currency?: string;
+  action_payee?: string;
+}
+
+/**
+ * The money of one confirm-each-time action (2.2.0). `amount` is a decimal
+ * string with exactly the currency's number of decimals (`"50.00"` USD,
+ * `"5000"` JPY, `"1.250"` KWD), greater than zero; `currency` is the ISO
+ * 4217 capital code; `payee` (optional, only with the other two) is the
+ * name the app gives the recipient, 1 to 140 characters. Nothing is
+ * trimmed, re-cased, rounded or converted, here or by the hosted service:
+ * a value in another form is refused with HTTP 400 `invalid_fields`.
+ */
+export interface ActionMoney {
+  amount: string;
+  currency: string;
+  payee?: string | null;
 }
 
 function statusClassFor(statusCode: number | undefined): StatusClass | null {
@@ -452,6 +481,16 @@ export interface ScopeOptions {
    */
   actionSummary?: string | ((req: Request) => string | undefined);
   /**
+   * Amount, currency and payee of THIS action (2.2.0): a value, or a
+   * function of the request (return undefined for an action without
+   * money). Shown on the hosted confirmation page as reported by the app
+   * and covered by the passkey signature; AgentAdmit does not check them
+   * against the request or the payment. Sent exactly as given. Unlike a
+   * summary, a function that throws fails the call (HTTP 500): the call is
+   * never sent without the money the app meant to have signed.
+   */
+  actionMoney?: ActionMoney | ((req: Request) => ActionMoney | undefined);
+  /**
    * Opt-in post-handler outcome reporting. When true, the middleware reports
    * only after Express emits `finish` with a real HTTP status. If the response
    * closes before finishing, no outcome is guessed.
@@ -514,6 +553,25 @@ export function requestTelemetry(
       }
       if (typeof summary === 'string' && summary.trim()) {
         telemetry.action_summary = summary.trim().slice(0, SUMMARY_MAX);
+      }
+    }
+    if (options?.actionMoney !== undefined) {
+      let money: unknown;
+      try {
+        money = typeof options.actionMoney === 'function' ? options.actionMoney(req) : options.actionMoney;
+      } catch (err: any) {
+        throw new ActionMoneyOptionError(`The actionMoney option threw: ${err?.message ?? String(err)}`);
+      }
+      if (money !== undefined && money !== null) {
+        if (typeof money !== 'object' || Array.isArray(money)) {
+          throw new ActionMoneyOptionError('The actionMoney option must give an object with amount and currency (and optionally payee).');
+        }
+        const m = money as Record<string, unknown>;
+        // Passed as given (no trim, no slice, no conversion); a member that
+        // is undefined or null is left out. The hosted service judges the rest.
+        if (m.amount !== undefined && m.amount !== null) telemetry.action_amount = m.amount as string;
+        if (m.currency !== undefined && m.currency !== null) telemetry.action_currency = m.currency as string;
+        if (m.payee !== undefined && m.payee !== null) telemetry.action_payee = m.payee as string;
       }
     }
   }
@@ -631,6 +689,15 @@ export function parseAgentReported(raw: unknown): AgentReported | null {
   return { platform, model };
 }
 
+/** The amount, currency and payee members of a wire block, strings only (2.2.0). */
+function moneyMembers(raw: Record<string, unknown>): { amount?: string; currency?: string; payee?: string } {
+  const out: { amount?: string; currency?: string; payee?: string } = {};
+  if (typeof raw.amount === 'string') out.amount = raw.amount;
+  if (typeof raw.currency === 'string') out.currency = raw.currency;
+  if (typeof raw.payee === 'string') out.payee = raw.payee;
+  return out;
+}
+
 export function parseActionDecline(raw: unknown): ActionDecline | null {
   if (!raw || typeof raw !== 'object') return null;
   const d = raw as Record<string, unknown>;
@@ -647,6 +714,9 @@ export function parseActionDecline(raw: unknown): ActionDecline | null {
     endpoint: nullableString(d.endpoint),
     request_digest: nullableString(d.request_digest),
     summary: nullableString(d.summary),
+    // 2.2.0: only when the action has them (only a JSON string is kept), as
+    // the hosted service sends them; an action without money is unchanged.
+    ...moneyMembers(d),
   };
 }
 
@@ -679,6 +749,9 @@ export function parseActionConfirmation(raw: unknown): ActionConfirmation | null
     endpoint: nullableString(c.endpoint),
     request_digest: nullableString(c.request_digest),
     summary: nullableString(c.summary),
+    // 2.2.0: only when the action has them (only a JSON string is kept), as
+    // the hosted service sends them; an action without money is unchanged.
+    ...moneyMembers(c),
   };
 }
 
@@ -715,6 +788,19 @@ export async function validateAgentToken(
     if (response.status === 401) {
       const errData = (await response.json().catch(() => ({}))) as Record<string, string>;
       throw new Error(errData.error_description || 'Token validation failed');
+    }
+    if (response.status === 400) {
+      // 2.2.0: a 400 naming invalid_fields is the app's action field in the
+      // wrong form (the token was not looked at). Any other 400 keeps the
+      // earlier path.
+      const errData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      const fields = errData.invalid_fields;
+      if (Array.isArray(fields) && fields.length > 0 && fields.every((f) => typeof f === 'string')) {
+        throw new ActionFieldsRejectedError(
+          fields as string[],
+          typeof errData.error_description === 'string' ? errData.error_description : null,
+        );
+      }
     }
     throw new Error(`Verification service returned ${response.status}`);
   }
@@ -977,6 +1063,10 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
       }
+      if (err instanceof ActionFieldsRejectedError || err instanceof ActionMoneyOptionError) {
+        // The app's own action fields, not the agent's token (2.2.0).
+        return res.status(500).json({ error: 'server_error', error_description: err.message });
+      }
       return res.status(401).json({ error: 'invalid_token', error_description: err.message });
     }
   };
@@ -1011,6 +1101,10 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     } catch (err: any) {
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
+      }
+      if (err instanceof ActionFieldsRejectedError || err instanceof ActionMoneyOptionError) {
+        // The app's own action fields, not the agent's token (2.2.0).
+        return res.status(500).json({ error: 'server_error', error_description: err.message });
       }
       return res.status(401).json({ error: 'invalid_token', error_description: err.message });
     }

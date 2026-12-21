@@ -96,6 +96,16 @@ export interface ActionConfirmation {
   endpoint: string | null;
   request_digest: string | null;
   summary: string | null;
+  /**
+   * The money of this action as the app sent it (2.2.0): the amount, its
+   * ISO 4217 currency code and the payee, exactly as stored and shown on the
+   * hosted page and covered by the passkey signature. Absent when the action
+   * carries none (payee: when none was sent). The amount is the one the app
+   * reports.
+   */
+  amount?: string;
+  currency?: string;
+  payee?: string;
 }
 
 /**
@@ -133,6 +143,10 @@ export interface ActionDecline {
   endpoint: string | null;
   request_digest: string | null;
   summary: string | null;
+  /** The declined action's amount, currency and payee (2.2.0), when it has them. */
+  amount?: string;
+  currency?: string;
+  payee?: string;
 }
 
 /**
@@ -152,5 +166,41 @@ export class ConfirmationDeclinedError extends VerifyRefusedError {
     this.name = 'ConfirmationDeclinedError';
     this.declined = declined;
     this.attestationStatus = attestationStatus;
+  }
+}
+
+/**
+ * The hosted service refused the form of an action field the app sent on
+ * the verify call (2.2.0): HTTP 400 `invalid_request` with an
+ * `invalid_fields` list, for example an amount with the wrong number of
+ * decimals for its currency. The fields are stored and shown exactly as
+ * sent, so nothing is corrected; fix the value in the app. The agent's
+ * token was never looked at, so this is not an invalid-token condition.
+ * `requireScope` answers it with HTTP 500 `server_error`.
+ */
+export class ActionFieldsRejectedError extends Error {
+  /** The refused field names as the hosted service named them. */
+  readonly invalidFields: string[];
+  /** The hosted service's description of the accepted form, or null. */
+  readonly description: string | null;
+
+  constructor(invalidFields: string[], description: string | null) {
+    super(`The authorization service refused action field(s) ${invalidFields.join(', ')}${description ? `: ${description}` : ''}`);
+    this.name = 'ActionFieldsRejectedError';
+    this.invalidFields = invalidFields;
+    this.description = description;
+  }
+}
+
+/**
+ * The app's `actionMoney` option failed (2.2.0): the function threw, or it
+ * returned something other than an object. The call is not sent without
+ * the money, because a money field the app meant to sign must never vanish.
+ * `requireScope` answers it with HTTP 500 `server_error`.
+ */
+export class ActionMoneyOptionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ActionMoneyOptionError';
   }
 }
