@@ -305,7 +305,7 @@ import { requireScope } from '@agentadmit/sdk';
 app.post(
   '/api/payments',
   requireScope('write:payments', {
-    actionSummary: 'Pay Alex for the March invoice',
+    actionSummary: (req) => `Pay invoice ${req.body.invoice_id}`,
     actionMoney: (req) => ({
       amount: req.body.amount_text, // "50.00"
       currency: req.body.currency,  // "USD"

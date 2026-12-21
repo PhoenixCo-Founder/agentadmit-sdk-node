@@ -287,9 +287,14 @@ async function introspectWithRetry(
   if (telemetry?.action_summary) body.action_summary = telemetry.action_summary;
   // Amount, currency and payee (2.2.0): sent exactly as the app gave them;
   // the hosted service judges the form and answers 400 invalid_fields.
-  if (telemetry?.action_amount !== undefined) body.action_amount = telemetry.action_amount;
-  if (telemetry?.action_currency !== undefined) body.action_currency = telemetry.action_currency;
-  if (telemetry?.action_payee !== undefined) body.action_payee = telemetry.action_payee;
+  // Each read once: a getter on a caller-built telemetry object cannot give
+  // one value to the check and another to the body.
+  const actionAmount = telemetry?.action_amount;
+  const actionCurrency = telemetry?.action_currency;
+  const actionPayee = telemetry?.action_payee;
+  if (actionAmount !== undefined) body.action_amount = actionAmount;
+  if (actionCurrency !== undefined) body.action_currency = actionCurrency;
+  if (actionPayee !== undefined) body.action_payee = actionPayee;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let response: globalThis.Response;
@@ -560,9 +565,17 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
         failure = 'not_object';
       } else {
         const m = money as Record<string, unknown>;
-        amount = m.amount;
-        currency = m.currency;
-        payee = m.payee;
+        // Each member read once; a Promise member gets a rejection handler
+        // at once (it fails below as bad_value) so it cannot go unhandled.
+        const settle = (v: unknown): unknown => {
+          if (v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as any).then === 'function') {
+            Promise.resolve(v).catch(() => undefined);
+          }
+          return v;
+        };
+        amount = settle(m.amount);
+        currency = settle(m.currency);
+        payee = settle(m.payee);
       }
     }
   } catch (err) {
@@ -589,7 +602,6 @@ export function requestTelemetry(
   scope?: string,
   options?: ScopeOptions,
 ): VerifyTelemetry | undefined {
-  if (!req && !scope && options?.actionMoney === undefined) return undefined;
   const telemetry: VerifyTelemetry = {};
   if (scope) telemetry.scope_used = scope;
   if (req) {
@@ -622,6 +634,7 @@ export function requestTelemetry(
   }
   // Outside `if (req)`: a plain value applies without a request too (2.2.0).
   applyActionMoney(telemetry, req, options);
+  if (!req && !scope && telemetry.action_amount === undefined) return undefined;
   return telemetry;
 }
 

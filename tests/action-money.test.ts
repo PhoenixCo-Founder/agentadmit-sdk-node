@@ -194,6 +194,73 @@ describe('a failing option fails the call', () => {
     expect(requestTelemetry(undefined, undefined, { actionMoney: { amount: '1', currency: 'X' } })?.action_amount).toBe('1');
   });
 
+  it('a one-shot actionMoney getter with neither request nor scope keeps its value', () => {
+    let reads = 0;
+    const opts: any = { get actionMoney() { reads += 1; return reads === 1 ? { amount: '50.00', currency: 'USD' } : undefined; } };
+    const t = requestTelemetry(undefined, undefined, opts);
+    expect(t).toEqual({ action_amount: '50.00', action_currency: 'USD' });
+    expect(reads).toBe(1);
+    const throwing: any = { get actionMoney() { throw new Error('SECRET'); } };
+    let caught: any;
+    try { requestTelemetry(undefined, undefined, throwing); } catch (e) { caught = e; }
+    expect(caught).toBeInstanceOf(ActionMoneyOptionError);
+    expect(caught.message).not.toContain('SECRET');
+    expect(requestTelemetry(undefined, undefined, {})).toBeUndefined();
+  });
+
+  it('one-shot money getters on direct telemetry are read once, the same body on every attempt', async () => {
+    const oneShot = (v: string) => { let n = 0; return () => { n += 1; return n === 1 ? v : undefined; }; };
+    const a = oneShot('50.00'); const c = oneShot('USD'); const p = oneShot('Alex');
+    const telemetry: any = { scope_used: 'write:payments' };
+    Object.defineProperty(telemetry, 'action_amount', { get: a, enumerable: true });
+    Object.defineProperty(telemetry, 'action_currency', { get: c, enumerable: true });
+    Object.defineProperty(telemetry, 'action_payee', { get: p, enumerable: true });
+    const limited = { status: 429, body: { error: 'rate_limited' } };
+    const ok = { status: 200, body: { active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] } };
+    const replies = [limited, ok];
+    const fn = jest.fn().mockImplementation(() => {
+      const r = replies.shift()!;
+      return Promise.resolve(new Response(JSON.stringify(r.body), { status: r.status, headers: { 'Content-Type': 'application/json', 'Retry-After': '0' } }));
+    });
+    global.fetch = fn as any;
+    const realRandom = Math.random; Math.random = () => 0;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { getConfig } = require('../src/config');
+      const cfg = getConfig(); const before = cfg.max_retries; cfg.max_retries = 1;
+      try { await validateAgentToken('ag_at_x', telemetry); } finally { cfg.max_retries = before; }
+    } finally { Math.random = realRandom; warn.mockRestore(); }
+    expect(fn).toHaveBeenCalledTimes(2);
+    const bodies = fn.mock.calls.map((call: any[]) => JSON.parse(call[1].body));
+    for (const b of bodies) {
+      expect([b.action_amount, b.action_currency, b.action_payee]).toEqual(['50.00', 'USD', 'Alex']);
+    }
+  });
+
+  it.each(['amount', 'currency', 'payee'])('a rejected Promise in %s fails as bad_value and is handled', async (member) => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown) => { unhandled.push(r); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const money: any = { amount: '50.00', currency: 'USD' };
+      money[member] = Promise.reject(new Error('SECRET'));
+      for (const mw of [requireScope, requireScopeIfAgent]) {
+        const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+        const res = fakeRes();
+        const next = jest.fn();
+        await mw('write:payments', { actionMoney: () => ({ ...money }) })(fakeReq(), res, next);
+        expect(res.statusCode).toBe(500);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(next).not.toHaveBeenCalled();
+      }
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('a function with no request fails, never drops the money', () => {
     let caught: any;
     try { requestTelemetry(undefined, 'write:payments', { actionMoney: () => ({ amount: '50.00', currency: 'USD' }) }); } catch (e) { caught = e; }
