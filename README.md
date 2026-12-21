@@ -288,6 +288,62 @@ Notes:
 }
 ```
 
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the SDK the amount, its
+currency and the payee with `actionMoney`, next to `actionSummary`. The SDK
+sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. A call that is not a payment gives no `actionMoney`, and
+nothing about it changes.
+
+```ts
+import { requireScope } from '@agentadmit/sdk';
+
+app.post(
+  '/api/payments',
+  requireScope('write:payments', {
+    actionSummary: (req) => `Pay invoice ${req.body.invoice_id}`,
+    actionMoney: (req) => ({
+      amount: req.body.amount_text, // "50.00"
+      currency: req.body.currency,  // "USD"
+      payee: req.body.payee_name,   // "Alex Rivera" (optional)
+    }),
+  }),
+  handler,
+);
+```
+
+- Each value is a string in one accepted form, and the SDK sends it exactly
+  as you give it: nothing is trimmed, re-cased, rounded or converted. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  The App Owner Guide ("Amount, currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. `validateAgentToken` throws `ActionFieldsRejectedError`
+  (`invalidFields`, `description`), and `requireScope` answers the agent with
+  HTTP 500 `server_error` naming the field: it is your app's value, not the
+  agent's token.
+- Return `undefined` for an action without money. Anything else that is not
+  an object with an amount and a currency fails the call with
+  `ActionMoneyOptionError` (HTTP 500 from `requireScope`), and the call is not
+  sent: a function that throws (also from a getter), an `async` function (the
+  SDK does not wait for it), `null`, an object without `amount` or
+  `currency`, or a value JSON would drop or change (a function, for example). Unlike a
+  summary, the money is not left out silently. The answer to the agent is a
+  fixed sentence; the exception from your function is on the error's `cause`.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks carry `amount`, `currency` and
+  `payee` when the action has them, and are unchanged when it has none.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
+
 ### Confirm each time: when the user has no passkey yet
 
 A confirmation needs a passkey the user already has for your app. A user who
@@ -424,7 +480,7 @@ The AgentAdmit Node.js SDK runs server-side and does not interact with app store
 - Manages connection lifecycle (create, revoke, audit) using your configured storage backend
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers) - each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text (trimmed and cut to 200 characters) and the `actionMoney` amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics - network calls occur only during active token validation
 - Does not maintain its own persistent storage - local state (connections, audit log) lives in the storage backend you configure
 

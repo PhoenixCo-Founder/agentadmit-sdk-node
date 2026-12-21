@@ -96,6 +96,16 @@ export interface ActionConfirmation {
   endpoint: string | null;
   request_digest: string | null;
   summary: string | null;
+  /**
+   * The money of this action as the app sent it (2.2.0): the amount, its
+   * ISO 4217 currency code and the payee, exactly as stored and shown on the
+   * hosted page and covered by the passkey signature. Absent when the action
+   * carries none (payee: when none was sent). The amount is the one the app
+   * reports.
+   */
+  amount?: string;
+  currency?: string;
+  payee?: string;
 }
 
 /**
@@ -133,6 +143,10 @@ export interface ActionDecline {
   endpoint: string | null;
   request_digest: string | null;
   summary: string | null;
+  /** The declined action's amount, currency and payee (2.2.0), when it has them. */
+  amount?: string;
+  currency?: string;
+  payee?: string;
 }
 
 /**
@@ -154,3 +168,60 @@ export class ConfirmationDeclinedError extends VerifyRefusedError {
     this.attestationStatus = attestationStatus;
   }
 }
+
+/**
+ * The hosted service refused the form of an action field the app sent on
+ * the verify call (2.2.0): HTTP 400 `invalid_request` with an
+ * `invalid_fields` list, for example an amount with the wrong number of
+ * decimals for its currency. The fields are stored and shown exactly as
+ * sent, so nothing is corrected; fix the value in the app. The agent's
+ * token was never looked at, so this is not an invalid-token condition.
+ * `requireScope` answers it with HTTP 500 `server_error`.
+ */
+export class ActionFieldsRejectedError extends Error {
+  /** The refused field names as the hosted service named them. */
+  readonly invalidFields: string[];
+  /** The hosted service's description of the accepted form, or null. */
+  readonly description: string | null;
+
+  constructor(invalidFields: string[], description: string | null) {
+    super(`The authorization service refused action field(s) ${invalidFields.join(', ')}${description ? `: ${description}` : ''}`);
+    this.name = 'ActionFieldsRejectedError';
+    this.invalidFields = invalidFields;
+    this.description = description;
+  }
+}
+
+/**
+ * The app's `actionMoney` option failed (2.2.0): the function threw, or it
+ * returned something other than an object. The call is not sent without
+ * the money, because a money field the app meant to sign must never vanish.
+ * `requireScope` answers it with HTTP 500 `server_error`.
+ */
+export class ActionMoneyOptionError extends Error {
+  /** Why: 'threw', 'async', 'not_object', 'missing' (amount or currency), 'no_request' (a function with no request to call it on) or 'bad_value' (a value JSON would drop or change). */
+  readonly reason: 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
+  /** The app's own exception when `reason` is 'threw'. */
+  readonly cause?: unknown;
+
+  /**
+   * The message is fixed text, so an exception from the app's own function
+   * (which can hold invoice or customer details) never reaches the agent;
+   * that exception is kept on `cause` for the app's own logs.
+   */
+  constructor(reason: 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value', cause?: unknown) {
+    super(ACTION_MONEY_OPTION_MESSAGES[reason]);
+    this.name = 'ActionMoneyOptionError';
+    this.reason = reason;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+const ACTION_MONEY_OPTION_MESSAGES = {
+  threw: 'The app could not give the amount for this action, so the call was not sent.',
+  async: 'The app gave the amount for this action from an async function, which the SDK does not wait for, so the call was not sent.',
+  not_object: 'The app gave the amount for this action in a shape the SDK does not accept, so the call was not sent.',
+  missing: 'The app gave the money of this action without an amount or a currency, so the call was not sent.',
+  no_request: 'The app gave the amount for this action as a function, but there was no request to call it on, so the call was not sent.',
+  bad_value: 'The app gave an amount, currency or payee of a kind that cannot be sent unchanged, so the call was not sent.',
+} as const;

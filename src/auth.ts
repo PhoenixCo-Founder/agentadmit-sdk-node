@@ -3,13 +3,14 @@
  * Token validation, scope enforcement, and audit logging for Express.
  */
 
+import { types as utilTypes } from 'util';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { getConfig } from './config';
 import { loadPublicKey } from './keys';
 import { StorageBackend } from './storage';
 import { createHash } from 'crypto';
-import { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError, type ActionConfirmation, type ActionDecline } from './errors';
+import { RateLimitError, VerifyRefusedError, ConfirmationRequiredError, ConfirmationDeclinedError, ActionFieldsRejectedError, ActionMoneyOptionError, type ActionConfirmation, type ActionDecline } from './errors';
 import type { ConsentVerdict } from './consent';
 
 let _storage: StorageBackend | null = null;
@@ -277,7 +278,7 @@ async function introspectWithRetry(
   // Per-call audit telemetry (1.10.0): the exercised scope and the inbound
   // endpoint/method ride the verify call so the hosted audit log records
   // what THIS call did — omitted entirely when unknown, never null.
-  const body: Record<string, string | boolean> = { token };
+  const body: Record<string, unknown> = { token };
   if (telemetry?.scope_used) body.scope_used = telemetry.scope_used;
   if (telemetry?.endpoint) body.endpoint = telemetry.endpoint;
   if (telemetry?.method) body.method = telemetry.method;
@@ -285,6 +286,26 @@ async function introspectWithRetry(
   if (telemetry?.action_attestation_id) body.action_attestation_id = telemetry.action_attestation_id;
   if (telemetry?.request_digest) body.request_digest = telemetry.request_digest;
   if (telemetry?.action_summary) body.action_summary = telemetry.action_summary;
+  // Amount, currency and payee (2.2.0): sent exactly as the app gave them;
+  // the hosted service judges the form and answers 400 invalid_fields.
+  // Each read once: a getter on a caller-built telemetry object cannot give
+  // one value to the check and another to the body.
+  const actionAmount = telemetry?.action_amount;
+  const actionCurrency = telemetry?.action_currency;
+  const actionPayee = telemetry?.action_payee;
+  // The shared wire boundary (also for callers that build telemetry
+  // themselves): a value JSON would drop or change is refused before any
+  // request, never sent as an action without money. null = not sent.
+  for (const v of [actionAmount, actionCurrency, actionPayee]) {
+    // A real Promise gets a rejection handler before it is refused.
+    if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
+  }
+  for (const v of [actionAmount, actionCurrency, actionPayee]) {
+    if (v !== undefined && v !== null && !jsonKeepsValue(v)) throw new ActionMoneyOptionError('bad_value');
+  }
+  if (actionAmount !== undefined && actionAmount !== null) body.action_amount = actionAmount;
+  if (actionCurrency !== undefined && actionCurrency !== null) body.action_currency = actionCurrency;
+  if (actionPayee !== undefined && actionPayee !== null) body.action_payee = actionPayee;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let response: globalThis.Response;
@@ -374,6 +395,30 @@ export interface VerifyTelemetry {
   /** App-supplied plain-language description of the action shown to the
    * human on the hosted page and committed into the signature. */
   action_summary?: string;
+  /**
+   * Amount, currency and payee of THIS action (2.2.0), as the app gave
+   * them. Sent unchanged as `action_amount` / `action_currency` /
+   * `action_payee`; the hosted service shows them on the confirmation page
+   * and commits them into the passkey signature.
+   */
+  action_amount?: string;
+  action_currency?: string;
+  action_payee?: string;
+}
+
+/**
+ * The money of one confirm-each-time action (2.2.0). `amount` is a decimal
+ * string with exactly the currency's number of decimals (`"50.00"` USD,
+ * `"5000"` JPY, `"1.250"` KWD), greater than zero; `currency` is the ISO
+ * 4217 capital code; `payee` (optional, only with the other two) is the
+ * name the app gives the recipient, 1 to 140 characters. Nothing is
+ * trimmed, re-cased, rounded or converted, here or by the hosted service:
+ * a value in another form is refused with HTTP 400 `invalid_fields`.
+ */
+export interface ActionMoney {
+  amount: string;
+  currency: string;
+  payee?: string | null;
 }
 
 function statusClassFor(statusCode: number | undefined): StatusClass | null {
@@ -452,6 +497,16 @@ export interface ScopeOptions {
    */
   actionSummary?: string | ((req: Request) => string | undefined);
   /**
+   * Amount, currency and payee of THIS action (2.2.0): a value, or a
+   * function of the request (return undefined for an action without
+   * money). Shown on the hosted confirmation page as reported by the app
+   * and covered by the passkey signature; AgentAdmit does not check them
+   * against the request or the payment. Sent exactly as given. Unlike a
+   * summary, a function that throws fails the call (HTTP 500): the call is
+   * never sent without the money the app meant to have signed.
+   */
+  actionMoney?: ActionMoney | ((req: Request) => ActionMoney | undefined);
+  /**
    * Opt-in post-handler outcome reporting. When true, the middleware reports
    * only after Express emits `finish` with a real HTTP status. If the response
    * closes before finishing, no outcome is guessed.
@@ -480,13 +535,92 @@ export function requestDigest(req: Request): string | undefined {
   return `sha256:${createHash('sha256').update(serialized, 'utf8').digest('hex')}`;
 }
 
+/** A value JSON sends unchanged: a string, a finite number or a boolean (2.2.0). */
+function jsonKeepsValue(v: unknown): boolean {
+  return typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+}
+
+/** Has a callable `then`, read without calling it. */
+function isThenable(v: unknown): boolean {
+  return v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as any).then === 'function';
+}
+
+type ActionMoneyFailure = 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
+
+/**
+ * Read the `actionMoney` option once, inside one protected step (2.2.0).
+ * Every read of app code (the option itself, the function call, each
+ * member, getters included) happens inside the try, so an app exception
+ * becomes the fixed `ActionMoneyOptionError` with the exception on `cause`.
+ * A member value is kept only if JSON sends it unchanged (a string, a
+ * finite number or a boolean; the hosted service refuses all but the
+ * string with 400 invalid_fields); anything JSON would drop or change fails
+ * the call before verify is called.
+ */
+function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, options: ScopeOptions | undefined): void {
+  let amount: unknown;
+  let currency: unknown;
+  let payee: unknown;
+  let failure: ActionMoneyFailure | null = null;
+  try {
+    const option = options?.actionMoney;
+    if (option === undefined) return;
+    let money: unknown;
+    if (typeof option === 'function') {
+      if (!req) {
+        failure = 'no_request';
+      } else {
+        money = option(req);
+      }
+    } else {
+      money = option;
+    }
+    if (failure === null) {
+      // Only undefined means "this action has no money".
+      if (money === undefined) return;
+      if (isThenable(money)) {
+        // Refused without calling its `then`; a real Promise gets a
+        // rejection handler so it cannot go unhandled.
+        if (utilTypes.isPromise(money)) (money as Promise<unknown>).catch(() => undefined);
+        failure = 'async';
+      } else if (money === null || typeof money !== 'object' || Array.isArray(money)) {
+        failure = 'not_object';
+      } else {
+        const m = money as Record<string, unknown>;
+        // Each member read once; a Promise member gets a rejection handler
+        // at once (it fails below as bad_value) so it cannot go unhandled.
+        const settle = (v: unknown): unknown => {
+          if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
+          return v;
+        };
+        amount = settle(m.amount);
+        currency = settle(m.currency);
+        payee = settle(m.payee);
+      }
+    }
+  } catch (err) {
+    throw new ActionMoneyOptionError('threw', err);
+  }
+  if (failure !== null) throw new ActionMoneyOptionError(failure);
+  if (amount === undefined || amount === null || currency === undefined || currency === null) {
+    throw new ActionMoneyOptionError('missing');
+  }
+  if (!jsonKeepsValue(amount) || !jsonKeepsValue(currency) || (payee !== undefined && payee !== null && !jsonKeepsValue(payee))) {
+    throw new ActionMoneyOptionError('bad_value');
+  }
+  // Passed as given (no trim, no slice, no conversion); the hosted service
+  // judges the form. A payee that is undefined or null is left out.
+  telemetry.action_amount = amount as string;
+  telemetry.action_currency = currency as string;
+  if (payee !== undefined && payee !== null) telemetry.action_payee = payee as string;
+}
+
 /** Build telemetry from an Express request (+ optional enforced scope). */
 export function requestTelemetry(
   req: Request | undefined,
   scope?: string,
   options?: ScopeOptions,
 ): VerifyTelemetry | undefined {
-  if (!req && !scope) return undefined;
   const telemetry: VerifyTelemetry = {};
   if (scope) telemetry.scope_used = scope;
   if (req) {
@@ -517,6 +651,9 @@ export function requestTelemetry(
       }
     }
   }
+  // Outside `if (req)`: a plain value applies without a request too (2.2.0).
+  applyActionMoney(telemetry, req, options);
+  if (!req && !scope && telemetry.action_amount === undefined) return undefined;
   return telemetry;
 }
 
@@ -631,6 +768,15 @@ export function parseAgentReported(raw: unknown): AgentReported | null {
   return { platform, model };
 }
 
+/** The amount, currency and payee members of a wire block, strings only (2.2.0). */
+function moneyMembers(raw: Record<string, unknown>): { amount?: string; currency?: string; payee?: string } {
+  const out: { amount?: string; currency?: string; payee?: string } = {};
+  if (typeof raw.amount === 'string') out.amount = raw.amount;
+  if (typeof raw.currency === 'string') out.currency = raw.currency;
+  if (typeof raw.payee === 'string') out.payee = raw.payee;
+  return out;
+}
+
 export function parseActionDecline(raw: unknown): ActionDecline | null {
   if (!raw || typeof raw !== 'object') return null;
   const d = raw as Record<string, unknown>;
@@ -647,6 +793,9 @@ export function parseActionDecline(raw: unknown): ActionDecline | null {
     endpoint: nullableString(d.endpoint),
     request_digest: nullableString(d.request_digest),
     summary: nullableString(d.summary),
+    // 2.2.0: only when the action has them (only a JSON string is kept), as
+    // the hosted service sends them; an action without money is unchanged.
+    ...moneyMembers(d),
   };
 }
 
@@ -679,6 +828,9 @@ export function parseActionConfirmation(raw: unknown): ActionConfirmation | null
     endpoint: nullableString(c.endpoint),
     request_digest: nullableString(c.request_digest),
     summary: nullableString(c.summary),
+    // 2.2.0: only when the action has them (only a JSON string is kept), as
+    // the hosted service sends them; an action without money is unchanged.
+    ...moneyMembers(c),
   };
 }
 
@@ -715,6 +867,19 @@ export async function validateAgentToken(
     if (response.status === 401) {
       const errData = (await response.json().catch(() => ({}))) as Record<string, string>;
       throw new Error(errData.error_description || 'Token validation failed');
+    }
+    if (response.status === 400) {
+      // 2.2.0: a 400 naming invalid_fields is the app's action field in the
+      // wrong form (the token was not looked at). Any other 400 keeps the
+      // earlier path.
+      const errData = ((await response.json().catch(() => null)) ?? {}) as Record<string, unknown>;
+      const fields = typeof errData === 'object' ? errData?.invalid_fields : undefined;
+      if (Array.isArray(fields) && fields.length > 0 && fields.every((f) => typeof f === 'string')) {
+        throw new ActionFieldsRejectedError(
+          fields as string[],
+          typeof errData.error_description === 'string' ? errData.error_description : null,
+        );
+      }
     }
     throw new Error(`Verification service returned ${response.status}`);
   }
@@ -977,6 +1142,10 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
       }
+      if (err instanceof ActionFieldsRejectedError || err instanceof ActionMoneyOptionError) {
+        // The app's own action fields, not the agent's token (2.2.0).
+        return res.status(500).json({ error: 'server_error', error_description: err.message });
+      }
       return res.status(401).json({ error: 'invalid_token', error_description: err.message });
     }
   };
@@ -1011,6 +1180,10 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     } catch (err: any) {
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
+      }
+      if (err instanceof ActionFieldsRejectedError || err instanceof ActionMoneyOptionError) {
+        // The app's own action fields, not the agent's token (2.2.0).
+        return res.status(500).json({ error: 'server_error', error_description: err.message });
       }
       return res.status(401).json({ error: 'invalid_token', error_description: err.message });
     }

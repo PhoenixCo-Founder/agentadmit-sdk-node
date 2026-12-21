@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (2.2.0)
+
+### Added
+
+- `actionMoney` option on `requireScope` and `requireScopeIfAgent`: the amount, currency and payee of a confirm-each-time action, sent as `action_amount`, `action_currency` and `action_payee` on the verify call exactly as given. The hosted page shows them and the passkey signs them. A function that throws, or a value that is not an object, fails the call (`ActionMoneyOptionError`, HTTP 500) instead of sending it without the money.
+- `ActionFieldsRejectedError`: the hosted 400 `invalid_fields` answer for a value in the wrong form; `requireScope` answers it with HTTP 500 `server_error` (before: 401 `invalid_token`). Any other 400 keeps the earlier path.
+- `amount`, `currency` and `payee` on the typed `confirmation` and `declined` blocks, only when the hosted block has them as strings; an action without money gets the same block as before.
+- `ActionMoney` type export.
+
 ## 2.1.0 (2026-12-15)
 
 ### Added
