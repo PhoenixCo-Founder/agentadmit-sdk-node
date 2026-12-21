@@ -147,6 +147,43 @@ describe('a failing option fails the call', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('the app exception text never reaches the agent', async () => {
+    const res = fakeRes();
+    await requireScope('write:payments', { actionMoney: () => { throw new Error('SECRET invoice 4471 for Jane Doe'); } })(fakeReq(), res, jest.fn());
+    expect(res.statusCode).toBe(500);
+    expect(JSON.stringify(res.body)).not.toContain('SECRET');
+    const res2 = fakeRes();
+    await requireScopeIfAgent('write:payments', { actionMoney: () => { throw new Error('SECRET'); } })(fakeReq(), res2, jest.fn());
+    expect(res2.statusCode).toBe(500);
+    expect(JSON.stringify(res2.body)).not.toContain('SECRET');
+    let caught: any;
+    try { requestTelemetry(fakeReq(), 'write:payments', { actionMoney: () => { throw new Error('SECRET'); } }); } catch (e) { caught = e; }
+    expect(caught.reason).toBe('threw');
+    expect(caught.cause.message).toBe('SECRET');
+  });
+
+  it.each([
+    ['null', () => null],
+    ['an async function', async () => ({ amount: '50.00', currency: 'USD' })],
+    ['a rejected Promise', () => Promise.reject(new Error('SECRET'))],
+    ['an object with nothing in it', () => ({})],
+    ['missing amount (empty request body)', (r: any) => ({ amount: r.body.amount_text, currency: 'USD' })],
+    ['missing currency', () => ({ amount: '50.00' })],
+    ['null currency', () => ({ amount: '50.00', currency: null })],
+  ])('%s fails the call in both middlewares: 500, verify not called, next not called', async (_label, fn) => {
+    for (const mw of [requireScope, requireScopeIfAgent]) {
+      const fetchMock = mockFetch({ active: true, user_id: 'u1', connection_id: 'c1', scopes: ['write:payments'] });
+      const res = fakeRes();
+      const next = jest.fn();
+      await mw('write:payments', { actionMoney: fn as any })(fakeReq({ body: {} }), res, next);
+      expect(res.statusCode).toBe(500);
+      expect(res.body.error).toBe('server_error');
+      expect(JSON.stringify(res.body)).not.toContain('SECRET');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+
   it('a value that is not an object fails the call', async () => {
     expect(() => requestTelemetry(fakeReq(), 'write:payments', { actionMoney: (() => '50.00 USD') as any }))
       .toThrow(ActionMoneyOptionError);
@@ -193,6 +230,13 @@ describe('the hosted 400 invalid_fields answer', () => {
     mockFetch({ error: 'invalid_request' }, 400);
     await requireScope('write:payments')(fakeReq(), res, jest.fn());
     expect(res.statusCode).toBe(401);
+  });
+
+  it('a 400 whose body is JSON null keeps the earlier path', async () => {
+    mockFetch(null, 400);
+    const err = await validateAgentToken('ag_at_x', { scope_used: 'write:payments' }).catch((e) => e);
+    expect(err).not.toBeInstanceOf(ActionFieldsRejectedError);
+    expect(err.message).toBe('Verification service returned 400');
   });
 
   it('an invalid_fields list with a non-string member keeps the earlier path', async () => {

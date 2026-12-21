@@ -559,18 +559,31 @@ export function requestTelemetry(
       let money: unknown;
       try {
         money = typeof options.actionMoney === 'function' ? options.actionMoney(req) : options.actionMoney;
-      } catch (err: any) {
-        throw new ActionMoneyOptionError(`The actionMoney option threw: ${err?.message ?? String(err)}`);
+      } catch (err) {
+        // The app's exception text stays on `cause`, never in the answer.
+        throw new ActionMoneyOptionError('threw', err);
       }
-      if (money !== undefined && money !== null) {
-        if (typeof money !== 'object' || Array.isArray(money)) {
-          throw new ActionMoneyOptionError('The actionMoney option must give an object with amount and currency (and optionally payee).');
+      // Only undefined means "this action has no money". A Promise (an async
+      // function), null, a non-object or an object without a string-or-other
+      // value for both amount and currency fails the call: sending it without
+      // the money would look like an action that has none.
+      if (money !== undefined) {
+        if (money !== null && typeof (money as any).then === 'function') {
+          // Keep a rejected Promise from going unhandled.
+          Promise.resolve(money).catch(() => undefined);
+          throw new ActionMoneyOptionError('async');
+        }
+        if (money === null || typeof money !== 'object' || Array.isArray(money)) {
+          throw new ActionMoneyOptionError('not_object');
         }
         const m = money as Record<string, unknown>;
-        // Passed as given (no trim, no slice, no conversion); a member that
-        // is undefined or null is left out. The hosted service judges the rest.
-        if (m.amount !== undefined && m.amount !== null) telemetry.action_amount = m.amount as string;
-        if (m.currency !== undefined && m.currency !== null) telemetry.action_currency = m.currency as string;
+        if (m.amount === undefined || m.amount === null || m.currency === undefined || m.currency === null) {
+          throw new ActionMoneyOptionError('missing');
+        }
+        // Passed as given (no trim, no slice, no conversion); the hosted
+        // service judges the form. A payee that is undefined or null is left out.
+        telemetry.action_amount = m.amount as string;
+        telemetry.action_currency = m.currency as string;
         if (m.payee !== undefined && m.payee !== null) telemetry.action_payee = m.payee as string;
       }
     }
@@ -793,8 +806,8 @@ export async function validateAgentToken(
       // 2.2.0: a 400 naming invalid_fields is the app's action field in the
       // wrong form (the token was not looked at). Any other 400 keeps the
       // earlier path.
-      const errData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      const fields = errData.invalid_fields;
+      const errData = ((await response.json().catch(() => null)) ?? {}) as Record<string, unknown>;
+      const fields = typeof errData === 'object' ? errData?.invalid_fields : undefined;
       if (Array.isArray(fields) && fields.length > 0 && fields.every((f) => typeof f === 'string')) {
         throw new ActionFieldsRejectedError(
           fields as string[],

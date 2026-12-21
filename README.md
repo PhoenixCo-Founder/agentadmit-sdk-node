@@ -327,10 +327,13 @@ app.post(
   (`invalidFields`, `description`), and `requireScope` answers the agent with
   HTTP 500 `server_error` naming the field: it is your app's value, not the
   agent's token.
-- If your `actionMoney` function throws or gives something other than an
-  object, the call fails with `ActionMoneyOptionError` (HTTP 500 from
-  `requireScope`) and is not sent. Unlike a summary, the money is not left
-  out silently. Return `undefined` for an action without money.
+- Return `undefined` for an action without money. Anything else that is not
+  an object with an amount and a currency fails the call with
+  `ActionMoneyOptionError` (HTTP 500 from `requireScope`), and the call is not
+  sent: a function that throws, an `async` function (the SDK does not wait
+  for it), `null`, or an object without `amount` or `currency`. Unlike a
+  summary, the money is not left out silently. The answer to the agent is a
+  fixed sentence; the exception from your function is on the error's `cause`.
 - On the retry, give the same three values: a retry whose values differ is
   refused with `attestation_status: "action_mismatch"`.
 - The `confirmation` and `declined` blocks carry `amount`, `currency` and
@@ -476,7 +479,7 @@ The AgentAdmit Node.js SDK runs server-side and does not interact with app store
 - Manages connection lifecycle (create, revoke, audit) using your configured storage backend
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers) - each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text and the `actionMoney` amount, currency and payee, which can name a person (the payee) and are sent to the hosted verify call as given
 - Does not perform passive background telemetry or analytics - network calls occur only during active token validation
 - Does not maintain its own persistent storage - local state (connections, audit log) lives in the storage backend you configure
 
