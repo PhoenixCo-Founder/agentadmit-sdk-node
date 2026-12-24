@@ -1048,7 +1048,15 @@ export async function validateAgentToken(
   };
 }
 
-const verifiedCalls = new WeakMap<Request, { token: string; telemetry: string; ctx: AgentAdmitContextLike }>();
+const verifiedCalls = new WeakMap<Request, { res: Response; token: string; telemetry: string; ctx: AgentAdmitContextLike }>();
+
+/**
+ * The response is still to be sent and its client is there. Anything that
+ * cannot say so (a hand-made response object) counts as over.
+ */
+function callIsLive(res: Response): boolean {
+  return res.writableEnded === false && !res.destroyed;
+}
 
 type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
 
@@ -1060,8 +1068,8 @@ function telemetryKey(telemetry: VerifyTelemetry | undefined): string {
 
 /**
  * Keep the answer of a call the consent gate verified and permitted, for a
- * scope gate behind it on the same request (2.2.0). The record ends with the
- * response, so it can never answer for a later call.
+ * scope gate behind it on the same request (2.2.0). It answers only while the
+ * response is still to be sent, so never for a later call.
  */
 export function rememberVerifiedCall(
   req: Request,
@@ -1070,12 +1078,9 @@ export function rememberVerifiedCall(
   telemetry: VerifyTelemetry,
   ctx: AgentAdmitContextLike,
 ): void {
-  // No end to listen for (a hand-made response object): keep no record.
-  if (typeof res.once !== 'function') return;
-  verifiedCalls.set(req, { token, telemetry: telemetryKey(telemetry), ctx });
-  const end = () => { verifiedCalls.delete(req); };
-  res.once('finish', end);
-  res.once('close', end);
+  // A copy: the app may edit what it finds on req.agentAdmit.
+  const kept = { ...ctx, scopes: [...ctx.scopes] };
+  verifiedCalls.set(req, { res, token, telemetry: telemetryKey(telemetry), ctx: kept });
 }
 
 /** The consent gate's answer when it declared exactly this call, else a new verify. */
@@ -1085,7 +1090,7 @@ async function verifiedContext(
   telemetry: VerifyTelemetry | undefined,
 ): Promise<AgentAdmitContextLike> {
   const call = verifiedCalls.get(req);
-  if (call && call.token === token && call.telemetry === telemetryKey(telemetry)) return call.ctx;
+  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) return call.ctx;
   return validateAgentToken(token, telemetry);
 }
 

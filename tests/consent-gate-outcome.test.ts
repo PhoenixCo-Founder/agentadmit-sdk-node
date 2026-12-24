@@ -163,6 +163,59 @@ describe('a scope gate behind the consent gate', () => {
   });
 });
 
+describe('a call that ended while it was being verified', () => {
+  it.each([
+    ['the client left', (res: any) => { res.destroy(); }],
+    ['a timeout answered', (res: any) => { res.status(504).end(); }],
+  ])('keeps no record when %s', async (_name, end) => {
+    let after = -1;
+    const hosted = global.fetch;
+    let current: any;
+    global.fetch = (async (url: any, init: any) => {
+      if (verifies.length === 0 && JSON.parse(init.body).token) {
+        end(current.res);
+        await new Promise((resolve) => setTimeout(resolve, 20)); // finish and close have fired
+      }
+      return hosted(url, init);
+    }) as any;
+    const done = new Promise<void>((resolve) => {
+      void call([
+        (req, res, next) => { current = { req, res }; next(); },
+        gate({ reportOutcome: false }),
+        requireScope(SCOPE),
+      ], () => { after = verifies.length; resolve(); }).catch(() => undefined);
+    });
+    await done;
+    expect(after).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+});
+
+it('keeps no record it cannot see the end of (a hand-made response object)', async () => {
+  const req: any = { headers: { authorization: 'Bearer ag_at_x' }, path: '/x', method: 'POST' };
+  const res: any = {};
+  await gate({ reportOutcome: false })(req, res, () => undefined);
+  await requireScope(SCOPE)(req, res, () => undefined);
+  expect(verifies).toHaveLength(2);
+});
+
+it('is not steered by an app that edits req.agentAdmit', async () => {
+  let seen: any;
+  const edit: RequestHandler = (req, _res, next) => {
+    const aa = (req as any).agentAdmit;
+    aa.audit_row_id = 'another-row';
+    aa.scopes.length = 0;
+    next();
+  };
+  await call([gate(), edit, requireScope(SCOPE, { reportOutcome: true })], (req, res) => {
+    seen = (req as any).agentAdmit;
+    res.json({});
+  });
+  expect(seen.scopes).toContain(SCOPE);
+  expect(verifies).toHaveLength(1);
+  expect(outcomes).toEqual([['row-1', 'executed', '2xx']]);
+});
+
 describe('the bearer scheme name', () => {
   it.each(['bearer ag_at_x', 'BEARER ag_at_x', 'Bearer  ag_at_x'])('%s is an agent', async (authorization) => {
     consent = { ...consent, granted: false };
