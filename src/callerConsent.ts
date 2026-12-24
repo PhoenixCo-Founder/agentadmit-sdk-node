@@ -40,7 +40,14 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { getConfig } from './config';
 import { VerifyRefusedError } from './errors';
-import { requestTelemetry, validateAgentToken } from './auth';
+import {
+  attachOutcomeReporter,
+  getBearerToken,
+  rememberVerifiedCall,
+  requestTelemetry,
+  validateAgentToken,
+  VerifyTelemetry,
+} from './auth';
 import { checkConsent, CallerClass } from './consent';
 
 /** The two token-less classes an app distinguishes from its own credentials. */
@@ -75,6 +82,14 @@ export interface CallerConsentOptions {
    * model, and this middleware defers to it unless you opt in.
    */
   gateHuman?: boolean;
+
+  /**
+   * Report the response status of a permitted external agent call to AgentAdmit
+   * after the response has finished (2.2.0). Off by default; meant for routes
+   * that change something. Nothing is reported for a person, for in-app AI,
+   * for a call this gate refuses, or for a response that did not finish.
+   */
+  reportOutcome?: boolean;
 }
 
 /** Context the middleware attaches to `req.agentAdmit`. */
@@ -82,11 +97,6 @@ export interface CallerConsentContext {
   auth_type: 'agent' | 'in_app_ai' | 'user';
   caller_class: CallerClass;
   [key: string]: unknown;
-}
-
-function getBearerToken(req: Request): string | null {
-  const auth = req.headers.authorization || '';
-  return auth.startsWith('Bearer ') ? auth.slice(7) : null;
 }
 
 /**
@@ -136,11 +146,12 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
     if (callerClass === 'external_agent') {
       const token = getBearerToken(req) as string;
       let ctx;
+      let telemetry: VerifyTelemetry;
       try {
         // Declare the exact exercised scope in the same hosted round trip,
         // with consent_first guaranteeing that a denied caller class cannot
         // learn scope state before this middleware returns its consent 403.
-        const telemetry = requestTelemetry(req, options.requiredScope) ?? {};
+        telemetry = requestTelemetry(req, options.requiredScope) ?? {};
         telemetry.consent_first = true;
         ctx = await validateAgentToken(token, telemetry);
       } catch (err: any) {
@@ -188,7 +199,10 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
         });
       }
 
-      (req as any).agentAdmit = { auth_type: 'agent', caller_class: 'external_agent', ...ctx, consent };
+      const permitted = { auth_type: 'agent', caller_class: 'external_agent', ...ctx, consent };
+      (req as any).agentAdmit = permitted;
+      rememberVerifiedCall(req, res, token, telemetry, permitted);
+      if (options.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       return next();
     }
 

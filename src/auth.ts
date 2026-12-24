@@ -29,10 +29,15 @@ function getStorage(): StorageBackend {
   return _storage;
 }
 
-function getBearerToken(req: Request): string | null {
-  const auth = req.headers.authorization || '';
-  if (auth.startsWith('Bearer ')) return auth.slice(7);
-  return null;
+/**
+ * The token of an `Authorization: Bearer` header, or null. The scheme name is
+ * case-insensitive (RFC 7235 section 2.1): reading only "Bearer" would let an
+ * agent's `bearer ag_at_...` pass a gate as if no agent were calling (2.2.0).
+ */
+export function getBearerToken(req: Request): string | null {
+  const header = (req.headers.authorization || '').trim();
+  if (header.slice(0, 7).toLowerCase() !== 'bearer ') return null;
+  return header.slice(7).trim() || null;
 }
 
 export interface AgentContext {
@@ -431,6 +436,8 @@ function statusClassFor(statusCode: number | undefined): StatusClass | null {
 function outcomeForStatus(statusCode: number | undefined): Outcome | null {
   const klass = statusClassFor(statusCode);
   if (!klass) return null;
+  // A server error does not say whether the change was stored (2.2.0).
+  if (statusCode! >= 500) return 'unknown';
   return statusCode! < 400 ? 'executed' : 'failed';
 }
 
@@ -1041,8 +1048,55 @@ export async function validateAgentToken(
   };
 }
 
-function attachOutcomeReporter(res: Response, auditRowId?: string): void {
+const verifiedCalls = new WeakMap<Request, { token: string; telemetry: string; ctx: AgentAdmitContextLike }>();
+
+type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
+
+/** Everything a verify call declares, except that it asked for consent first. */
+function telemetryKey(telemetry: VerifyTelemetry | undefined): string {
+  const { consent_first: _consentFirst, ...declared } = telemetry ?? {};
+  return JSON.stringify(declared, Object.keys(declared).sort());
+}
+
+/**
+ * Keep the answer of a call the consent gate verified and permitted, for a
+ * scope gate behind it on the same request (2.2.0). The record ends with the
+ * response, so it can never answer for a later call.
+ */
+export function rememberVerifiedCall(
+  req: Request,
+  res: Response,
+  token: string,
+  telemetry: VerifyTelemetry,
+  ctx: AgentAdmitContextLike,
+): void {
+  // No end to listen for (a hand-made response object): keep no record.
+  if (typeof res.once !== 'function') return;
+  verifiedCalls.set(req, { token, telemetry: telemetryKey(telemetry), ctx });
+  const end = () => { verifiedCalls.delete(req); };
+  res.once('finish', end);
+  res.once('close', end);
+}
+
+/** The consent gate's answer when it declared exactly this call, else a new verify. */
+async function verifiedContext(
+  req: Request,
+  token: string,
+  telemetry: VerifyTelemetry | undefined,
+): Promise<AgentAdmitContextLike> {
+  const call = verifiedCalls.get(req);
+  if (call && call.token === token && call.telemetry === telemetryKey(telemetry)) return call.ctx;
+  return validateAgentToken(token, telemetry);
+}
+
+const reportedRows = new WeakMap<Response, Set<string>>();
+
+/** Report one verified call once, after its response has finished. */
+export function attachOutcomeReporter(res: Response, auditRowId?: string): void {
   if (!auditRowId) return;
+  const rows = reportedRows.get(res) ?? new Set<string>();
+  if (rows.has(auditRowId)) return;
+  reportedRows.set(res, rows.add(auditRowId));
   let finished = false;
   res.once('finish', () => {
     finished = true;
@@ -1125,7 +1179,7 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       // The verify call carries scope_used (1.10.0 telemetry) — the hosted
       // service records the exercised scope and refuses ungranted ones
       // itself; the local check below stays as defense in depth.
-      const ctx = await validateAgentToken(token, requestTelemetry(req, scope, options));
+      const ctx = await verifiedContext(req, token, requestTelemetry(req, scope, options));
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
           error: 'insufficient_scope',
@@ -1164,7 +1218,7 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     }
 
     try {
-      const ctx = await validateAgentToken(token, requestTelemetry(req, scope, options));
+      const ctx = await verifiedContext(req, token, requestTelemetry(req, scope, options));
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
           error: 'insufficient_scope',
