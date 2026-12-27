@@ -478,11 +478,12 @@ export async function reportOutcome(
   if (!response.ok) {
     throw new Error(data?.error_description || data?.error || `Outcome report failed with HTTP ${response.status}`);
   }
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+  // The hosted service names the row it stored and repeats the outcome.
+  if (!data?.outcome_row_id || typeof data.outcome_row_id !== 'string' || data.outcome !== outcome) {
     throw new Error(`Outcome report answered HTTP ${response.status} with an unreadable receipt; it may have been stored`);
   }
   return {
-    outcome_row_id: String(data.outcome_row_id),
+    outcome_row_id: data.outcome_row_id,
     outcome: data.outcome as Outcome,
     status_class: (data.status_class ?? null) as StatusClass | null,
     chain_seq: typeof data.chain_seq === 'number' ? data.chain_seq : null,

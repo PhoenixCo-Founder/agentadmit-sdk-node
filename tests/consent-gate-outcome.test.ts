@@ -63,7 +63,7 @@ beforeEach(() => {
       return group === 'down' ? answer({ error: 'consent_unavailable' }, 503) : answer(group);
     }
     outcomes.push([String(url).split('/').slice(-2)[0], body.outcome, body.status_class]);
-    return answer({ error: 'refused' }, outcomeStatus);
+    return answer(outcomeStatus === 201 ? { outcome_row_id: 'o1', outcome: body.outcome } : { error: 'refused' }, outcomeStatus);
   }) as any;
 });
 afterEach(() => { global.fetch = realFetch; jest.restoreAllMocks(); });
