@@ -64,6 +64,14 @@ describe('checkConsent', () => {
     jest.restoreAllMocks();
   });
 
+  it('takes no redirect for a verdict', async () => {
+    const fetchMock = jest.fn().mockResolvedValue(jsonResponse(GRANTED_VERDICT, 302));
+    global.fetch = fetchMock as any;
+    await expect(checkConsent({ appUserId: 'u1', callerClass: 'in_app_ai' })).rejects.toThrow('HTTP 302');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].redirect).toBe('manual');
+  });
+
   it('returns the verdict on 200 and posts the right request shape', async () => {
     const fetchMock = jest.fn().mockResolvedValue(jsonResponse(GRANTED_VERDICT));
     global.fetch = fetchMock as any;

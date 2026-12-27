@@ -42,6 +42,7 @@ async function callConsentEndpoint(path: string, body: Record<string, any>): Pro
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    redirect: 'manual', // a followed redirect's page is no verdict
     signal: AbortSignal.timeout(10_000),
   });
   if (!resp.ok) {
