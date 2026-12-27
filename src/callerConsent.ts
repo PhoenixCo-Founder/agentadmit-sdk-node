@@ -77,7 +77,10 @@ export interface CallerConsentOptions {
   /**
    * Optional finer-than-class consent group. A permitted agent call then also
    * asks the Consent Ledger for this group (one more hosted call, counted like
-   * any consent check).
+   * any consent check). On a confirm-each-time route, give the group to this
+   * gate and the scope to a scope gate behind it: the group is asked for after
+   * the verify call, which names the owner, so with both here a confirmation
+   * can be asked for, or spent, on a call the group refuses.
    */
   scopeGroup?: string;
 
