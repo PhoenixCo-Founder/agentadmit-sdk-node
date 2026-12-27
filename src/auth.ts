@@ -323,6 +323,7 @@ async function introspectWithRetry(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
+        redirect: 'manual', // the agent's token goes to no other address, and no other page answers for it
       });
     } catch (err: any) {
       throw new Error(`AgentAdmit introspection failed (network): ${err.message}`);

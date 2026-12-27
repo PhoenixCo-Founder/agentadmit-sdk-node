@@ -138,6 +138,43 @@ describe('callerConsent({ reportOutcome: true })', () => {
     expect(outcomes).toEqual([]);
   });
 
+  it('takes no redirect for a verify answer', async () => {
+    const hosted = global.fetch;
+    const redirects: any[] = [];
+    let status = 302;
+    global.fetch = (async (url: any, init: any) => {
+      const answered = await hosted(url, init);
+      if (!JSON.parse(init.body).token) return answered;
+      redirects.push(init.redirect);
+      return new Response(await answered.text(), { status });
+    }) as any;
+    let ran = 0;
+    const handler: RequestHandler = (_req, res) => { ran += 1; res.status(200).json({}); };
+    expect(await call([gate()], handler)).toBeGreaterThanOrEqual(400);
+    expect([ran, redirects]).toEqual([0, ['manual']]);
+    status = 200;
+    expect(await call([gate()], handler)).toBe(200);
+    expect(ran).toBe(1);
+  });
+
+  it('asks for the group before the scoped verify of a retry behind it', async () => {
+    const seen: any[] = [];
+    const hosted = global.fetch;
+    global.fetch = (async (url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      if (body.token) seen.push(['verify', body.scope_used]);
+      else if (body.app_user_id) seen.push(['group', body.scope_group]);
+      return hosted(url, init);
+    }) as any;
+    const gates = [callerConsent({ scopeGroup: 'money' }), requireScope(SCOPE)];
+    expect(await call(gates)).toBe(200);
+    expect(seen).toEqual([['verify', undefined], ['group', 'money'], ['verify', SCOPE]]);
+    seen.length = 0;
+    group = { granted: false, source: 'setting' };
+    expect(await call(gates)).toBe(403);
+    expect(seen).toEqual([['verify', undefined], ['group', 'money']]);
+  });
+
   it('takes no redirect for a receipt', async () => {
     const hosted = global.fetch;
     let redirect: any;
