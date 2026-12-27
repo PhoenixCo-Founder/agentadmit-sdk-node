@@ -49,7 +49,7 @@ import {
   validateAgentToken,
   VerifyTelemetry,
 } from './auth';
-import { checkConsent, CallerClass } from './consent';
+import { CALLER_CLASSES, checkConsent, CallerClass } from './consent';
 
 /** The two token-less classes an app distinguishes from its own credentials. */
 export type NonAgentClass = 'human_session' | 'in_app_ai';
@@ -130,6 +130,14 @@ async function resolveOwner(
 }
 
 /**
+ * What the app's own callback threw, for `next`. Always a real error: `next`
+ * reads `undefined`, 'route' and 'router' as "go on".
+ */
+function callbackError(name: string, thrown: unknown): Error {
+  return thrown instanceof Error ? thrown : new Error(`${name} failed: ${String(thrown)}`);
+}
+
+/**
  * Express middleware enforcing caller-identity consent at a single endpoint.
  *
  * @example
@@ -144,8 +152,22 @@ async function resolveOwner(
  * );
  */
 export function callerConsent(options: CallerConsentOptions = {}): RequestHandler {
+  let unknownClassLogged = false;
   return async (req: Request, res: Response, next: NextFunction) => {
-    const callerClass = classifyCaller(req, options);
+    let callerClass: CallerClass;
+    try {
+      callerClass = classifyCaller(req, options);
+    } catch (err) {
+      return next(callbackError('classifyNonAgent', err));
+    }
+    if (!CALLER_CLASSES.includes(callerClass) && !unknownClassLogged) {
+      unknownClassLogged = true;
+      // The value itself is not printed: it may come from a credential.
+      console.error(
+        `[AgentAdmit] classifyNonAgent returned a value (${typeof callerClass}) that is neither 'human_session' nor ` +
+        "'in_app_ai'; such callers are treated as human sessions. An async classifier is not supported.",
+      );
+    }
 
     // ── external_agent: hosted introspection carries the verdict + scopes ──
     if (callerClass === 'external_agent') {
@@ -158,7 +180,7 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
         // learn scope state before this middleware returns its consent 403.
         telemetry = requestTelemetry(req, options.requiredScope) ?? {};
         telemetry.consent_first = true;
-        ctx = await validateAgentToken(token, telemetry);
+        ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
       } catch (err: any) {
         if (responseIsOver(res)) return;
         if (err instanceof VerifyRefusedError) {
@@ -218,7 +240,14 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
 
     // ── in_app_ai: your own AI code path, gated on the ledger ──────────────
     if (callerClass === 'in_app_ai') {
-      const owner = await resolveOwner(options, req, 'in_app_ai');
+      let owner;
+      try {
+        owner = await resolveOwner(options, req, 'in_app_ai');
+      } catch (err) {
+        if (responseIsOver(res)) return;
+        return next(callbackError('resolveDataOwnerId', err));
+      }
+      if (responseIsOver(res)) return;
       if (!owner) {
         return res.status(500).json({
           error: 'server_error',
@@ -243,7 +272,14 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
 
     // ── human_session: your own permission model (Branch A) ────────────────
     if (options.gateHuman) {
-      const owner = await resolveOwner(options, req, 'human_session');
+      let owner;
+      try {
+        owner = await resolveOwner(options, req, 'human_session');
+      } catch (err) {
+        if (responseIsOver(res)) return;
+        return next(callbackError('resolveDataOwnerId', err));
+      }
+      if (responseIsOver(res)) return;
       if (!owner) {
         return res.status(500).json({
           error: 'server_error',

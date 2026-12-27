@@ -278,6 +278,7 @@ async function introspectWithRetry(
   apiKey: string,
   maxRetries: number,
   telemetry?: VerifyTelemetry,
+  isOver?: () => boolean,
 ): Promise<globalThis.Response> {
   let delay = 1000; // ms
   let waitedMs = 0; // cumulative wait across retries
@@ -371,6 +372,9 @@ async function introspectWithRetry(
     );
 
     await sleep(totalWaitMs);
+    // Nobody waits for the answer any more: another verify could consume a
+    // confirmation for a handler that will not run.
+    if (isOver?.()) throw new Error('The response ended before the call was verified');
     delay = Math.min(delay * 2, 30_000);
   }
 
@@ -848,10 +852,14 @@ export function parseActionConfirmation(raw: unknown): ActionConfirmation | null
  *
  * `telemetry` (1.10.0) rides the verify call so the hosted audit log
  * records the exercised scope, endpoint, and method for THIS call.
+ *
+ * `isOver` (2.2.0) is asked before a rate-limited verify is sent again; when
+ * it says true, nothing more is sent and the call fails.
  */
 export async function validateAgentToken(
   token: string,
   telemetry?: VerifyTelemetry,
+  isOver?: () => boolean,
 ): Promise<Omit<AgentContext, 'auth_type'>> {
   const config = getConfig();
 
@@ -868,7 +876,7 @@ export async function validateAgentToken(
 
   // introspectWithRetry handles 429 with exponential backoff + jitter.
   // RateLimitError propagates to the caller when retries are exhausted.
-  const response = await introspectWithRetry(verifyUrl, token, appId, apiKey, maxRetries, telemetry);
+  const response = await introspectWithRetry(verifyUrl, token, appId, apiKey, maxRetries, telemetry, isOver);
 
   // Non-2xx response: treat token as invalid regardless of body content.
   // 401 gets a more descriptive message if the body cooperates.
@@ -970,6 +978,7 @@ export async function validateAgentToken(
 
   // User lookup from app's local database (if storage is configured)
   let user: Record<string, any> = { [config.user_lookup_field]: userId };
+  sdkMadeUsers.add(user);
   try {
     const storage = getStorage();
     const localUser = await storage.getUser(userId, config.user_lookup_field);
@@ -1053,6 +1062,9 @@ export async function validateAgentToken(
   };
 }
 
+/** User objects the SDK made because the app's storage had no record. */
+const sdkMadeUsers = new WeakSet<object>();
+
 type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
 
 /** Who the access log names: read once, when the call was verified. */
@@ -1088,18 +1100,22 @@ function telemetryKey(telemetry: VerifyTelemetry | undefined): string {
 function loggedCaller(ctx: AgentAdmitContextLike): LoggedCaller {
   return {
     connectionId: ctx.connection?.connection_id,
-    userId: ctx.user?.[getConfig().user_lookup_field],
+    userId: ctx.app_user_id,
     agentLabel: ctx.connection?.agent_label,
   };
 }
 
 /**
  * A copy of everything the SDK wrote, with `scopes` and `connection.scopes`
- * one list as in a fresh context. `user` is the app's own record and stays it.
+ * one list as in a fresh context. `user` is the app's own record and stays it,
+ * unless the app has none and the SDK made one.
  */
 function copyContext(ctx: AgentAdmitContextLike): AgentAdmitContextLike {
   const { user, ...own } = ctx;
-  return { user, ...structuredClone(own) };
+  if (!sdkMadeUsers.has(user)) return { user, ...structuredClone(own) };
+  const made = { ...user };
+  sdkMadeUsers.add(made);
+  return { user: made, ...structuredClone(own) };
 }
 
 /**
@@ -1127,6 +1143,7 @@ export function rememberVerifiedCall(
 /** The consent gate's answer when it declared exactly this call, else a new verify. */
 async function verifiedContext(
   req: Request,
+  res: Response,
   token: string,
   telemetry: VerifyTelemetry | undefined,
 ): Promise<{ ctx: AgentAdmitContextLike; caller: LoggedCaller }> {
@@ -1134,7 +1151,7 @@ async function verifiedContext(
   if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) {
     return { ctx: copyContext(call.ctx), caller: call.caller };
   }
-  const ctx = await validateAgentToken(token, telemetry);
+  const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
   return { ctx, caller: loggedCaller(ctx) };
 }
 
@@ -1188,7 +1205,7 @@ export function requirePresence() {
     }
 
     try {
-      const ctx = await validateAgentToken(token, requestTelemetry(req));
+      const ctx = await validateAgentToken(token, requestTelemetry(req), () => responseIsOver(res));
       if (responseIsOver(res)) return;
       if (!presenceVerified(ctx)) {
         return res.status(403).json({
@@ -1230,7 +1247,7 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       // The verify call carries scope_used (1.10.0 telemetry) — the hosted
       // service records the exercised scope and refuses ungranted ones
       // itself; the local check below stays as defense in depth.
-      const { ctx, caller } = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      const { ctx, caller } = await verifiedContext(req, res, token, requestTelemetry(req, scope, options));
       if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
@@ -1272,7 +1289,7 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     }
 
     try {
-      const { ctx, caller } = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      const { ctx, caller } = await verifiedContext(req, res, token, requestTelemetry(req, scope, options));
       if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
@@ -1315,7 +1332,7 @@ export function resolveAuth() {
 
     if (token.startsWith(config.token_prefix_access)) {
       try {
-        const ctx = await validateAgentToken(token, requestTelemetry(req));
+        const ctx = await validateAgentToken(token, requestTelemetry(req), () => responseIsOver(res));
         if (responseIsOver(res)) return;
         (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
         return next();
@@ -1335,14 +1352,17 @@ export function resolveAuth() {
 
     try {
       const userId = await _verifyUserToken(token);
+      if (responseIsOver(res)) return;
       const storage = getStorage();
       const user = await storage.getUser(userId, config.user_lookup_field);
+      if (responseIsOver(res)) return;
       if (!user) {
         return res.status(404).json({ error: 'user_not_found' });
       }
       (req as any).agentAdmit = { auth_type: 'user', user, scopes: ['*'], connection: null };
       next();
     } catch {
+      if (responseIsOver(res)) return;
       return res.status(401).json({ error: 'invalid_token' });
     }
   };

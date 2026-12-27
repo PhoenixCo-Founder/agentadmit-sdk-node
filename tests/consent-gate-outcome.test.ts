@@ -11,8 +11,11 @@ import { join } from 'path';
 import express, { RequestHandler } from 'express';
 
 import { loadConfig } from '../src/config';
+import { checkConsent } from '../src/consent';
 import { callerConsent } from '../src/callerConsent';
-import { requirePresence, requireScope, requireScopeIfAgent, resolveAuth, setStorage } from '../src/auth';
+import {
+  requirePresence, requireScope, requireScopeIfAgent, resolveAuth, setStorage, setUserVerifier,
+} from '../src/auth';
 import { MemoryStorage } from '../src/storage';
 
 const SCOPE = 'write:x';
@@ -25,6 +28,7 @@ let checks: any[];
 let storage: MemoryStorage;
 let group: any;
 let outcomeStatus: number;
+let verdict: any; // fields laid over the verify answer
 
 beforeEach(() => {
   const path = join(mkdtempSync(join(tmpdir(), 'aa-node-gate-outcome-')), 'agentadmit.yaml');
@@ -41,6 +45,7 @@ beforeEach(() => {
   group = { granted: true, source: 'setting' };
   consent = { caller_class: 'external_agent', granted: true, source: 'setting', evaluated_at: 'x' };
   outcomeStatus = 201;
+  verdict = {};
   global.fetch = (async (url: any, init: any) => {
     const body = JSON.parse(init.body);
     const answer = (data: unknown, status = 200) =>
@@ -50,11 +55,12 @@ beforeEach(() => {
       return answer({
         active: true, user_id: 'u1', connection_id: 'c1', scopes: consent?.granted !== false ? [SCOPE, 'delete:x'] : [],
         ...(consent ? { consent } : {}), ...(consent?.granted !== false ? { audit_row_id: `row-${verifies.length}` } : {}),
+        ...verdict,
       });
     }
     if (body.app_user_id) {
       checks.push(body);
-      return group ? answer(group) : answer({ error: 'consent_unavailable' }, 503);
+      return group === 'down' ? answer({ error: 'consent_unavailable' }, 503) : answer(group);
     }
     outcomes.push([String(url).split('/').slice(-2)[0], body.outcome, body.status_class]);
     return answer({ error: 'refused' }, outcomeStatus);
@@ -181,28 +187,37 @@ describe('a call that ended while a gate was waiting', () => {
     ['the client left', (res) => { res.destroy(); }],
     ['a timeout answered', (res) => { res.status(504).end(); }],
   ];
-  const gates: [string, () => RequestHandler, string][] = [
-    ['callerConsent', () => gate(), 'token'],
-    ['callerConsent, at the group check', () => gate({ scopeGroup: 'g' }), 'app_user_id'],
+  const denied = () => { consent = { ...consent, granted: false }; group = { granted: false }; };
+  const refused = () => { verdict = { error: 'insufficient_scope' }; };
+  const lacking = () => { verdict = { scopes: ['read:x'] }; };
+  const unproven = () => { verdict = { presence: { verified: false } }; };
+  const gates: [string, () => RequestHandler, string, () => void][] = [
+    ['callerConsent', () => gate(), 'token', denied],
+    ['callerConsent, at the group check', () => gate({ scopeGroup: 'g' }), 'app_user_id', denied],
     ['callerConsent for in-app AI', () => callerConsent({
       classifyNonAgent: () => 'in_app_ai', resolveDataOwnerId: () => 'u1',
-    }), 'app_user_id'],
-    ['callerConsent for a person', () => callerConsent({ gateHuman: true, resolveDataOwnerId: () => 'u1' }), 'app_user_id'],
-    ['requireScope', () => requireScope(SCOPE, { reportOutcome: true }), 'token'],
-    ['requireScopeIfAgent', () => requireScopeIfAgent(SCOPE), 'token'],
-    ['requirePresence', () => requirePresence(), 'token'],
-    ['resolveAuth', () => resolveAuth(), 'token'],
+    }), 'app_user_id', denied],
+    ['callerConsent for a person', () => callerConsent({ gateHuman: true, resolveDataOwnerId: () => 'u1' }), 'app_user_id', denied],
+    ['requireScope', () => requireScope(SCOPE, { reportOutcome: true }), 'token', refused],
+    ['requireScopeIfAgent', () => requireScopeIfAgent(SCOPE), 'token', refused],
+    ['requireScope, not granted', () => requireScope(SCOPE), 'token', lacking],
+    ['requireScopeIfAgent, not granted', () => requireScopeIfAgent(SCOPE), 'token', lacking],
+    ['requirePresence', () => requirePresence(), 'token', unproven],
+    ['resolveAuth', () => resolveAuth(), 'token', refused],
   ];
-  const cases = ways.flatMap(([way, end]) => gates.flatMap(([name, make, at]) =>
-    ['allowed', 'refused', 'failed'].map((then) => [name, way, then, end, make, at] as const)));
+  const cases = ways.flatMap(([way, end]) => gates.flatMap(([name, make, at, refuse]) =>
+    ['allowed', 'refused', 'failed'].map((then) => [name, way, then, end, make, at, refuse] as const)));
 
-  it.each(cases)('%s: %s, then the hosted answer is %s', async (name, _way, then, end, make, at) => {
+  it.each(cases)('%s: %s, then the hosted answer is %s', async (name, _way, then, end, make, at, refuse) => {
+    verdict = { presence: { verified: true } };
     const hosted = global.fetch;
     let current: any;
     let waited = false;
     let threw: unknown;
     let ran = false;
     let sentAfter = 0;
+    let settle: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
     global.fetch = (async (url: any, init: any) => {
       if (at in JSON.parse(init.body)) {
         end(current.res);
@@ -210,18 +225,17 @@ describe('a call that ended while a gate was waiting', () => {
         waited = true;
         current.res.json = () => { sentAfter += 1; };
         if (then === 'failed') throw new Error('hosted is down');
-        if (then === 'refused') { consent = { ...consent, granted: false }; group = { granted: false }; }
+        if (then === 'refused') refuse();
       }
       return hosted(url, init);
     }) as any;
     const watched: RequestHandler = async (req, res, next) => {
       current = { req, res };
-      try { await (make() as any)(req, res, next); } catch (err) { threw = err; }
+      try { await (make() as any)(req, res, next); } catch (err) { threw = err; } finally { settle(); }
     };
     const person = name.endsWith('AI') || name.endsWith('person');
     await call([watched], () => { ran = true; }, person ? 'Bearer session' : undefined).catch(() => undefined);
-    for (let i = 0; i < 200 && !waited; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settled;
     expect({ waited, ran, sentAfter, threw }).toEqual({ waited: true, ran: false, sentAfter: 0, threw: undefined });
     expect(outcomes).toEqual([]);
   });
@@ -280,12 +294,117 @@ it.each([['requireScope', requireScope], ['requireScopeIfAgent', requireScopeIfA
     expect(res.json).not.toHaveBeenCalled();
   });
 
-it('is not steered by an app that edits req.agentAdmit, at any gate', async () => {
+describe('a wait on the app\'s own code that outlives the response', () => {
+  const person = async () => {
+    const made = await handMade();
+    made.req.headers.authorization = 'Bearer session';
+    return made;
+  };
+  const during = <T>(res: any, then: () => T) => async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    res.writableEnded = true;
+    return then();
+  };
+  const boom = (): any => { throw new Error('lookup'); };
+  const quiet = (made: any) => {
+    expect(made.next).not.toHaveBeenCalled();
+    expect(made.res.json).not.toHaveBeenCalled();
+    expect(checks).toEqual([]);
+  };
+
+  it.each([['success', () => 'u1'], ['rejection', boom]])('resolveAuth at the token verifier: %s', async (_n, then) => {
+    const made = await person();
+    const lookup = jest.spyOn(storage, 'getUser').mockResolvedValue({ user_id: 'u1' } as any);
+    setUserVerifier(during(made.res, then) as any);
+    await resolveAuth()(made.req, made.res, made.next);
+    quiet(made);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it.each([['a user', () => ({ user_id: 'u1' })], ['no user', () => null], ['rejection', boom]])(
+    'resolveAuth at the user lookup: %s', async (_n, then) => {
+      const made = await person();
+      setUserVerifier(() => 'u1');
+      jest.spyOn(storage, 'getUser').mockImplementation(during(made.res, then) as any);
+      await resolveAuth()(made.req, made.res, made.next);
+      quiet(made);
+    });
+
+  const paths: [string, any][] = [['in-app AI', { classifyNonAgent: () => 'in_app_ai' }], ['a person', { gateHuman: true }]];
+  it.each(paths.flatMap(([name, more]) => ([['an owner', () => 'u1'], ['no owner', () => ''], ['rejection', boom]] as const)
+    .map(([what, then]) => [name, what, more, then] as const)))('callerConsent for %s at the owner lookup: %s', async (_a, _b, more, then) => {
+    const made = await person();
+    await callerConsent({ ...more, resolveDataOwnerId: during(made.res, then) as any })(made.req, made.res, made.next);
+    quiet(made);
+  });
+
+  it.each(paths.flatMap(([name, more]) => [new Error('db'), undefined, 'route', 'router'].map((thrown) => [name, thrown, more] as const)))(
+    'callerConsent for %s hands a rejected owner lookup (%s) to the error handler', async (_n, thrown, more) => {
+      let ran = false;
+      const resolveDataOwnerId = () => Promise.reject(thrown);
+      expect(await call([callerConsent({ ...more, resolveDataOwnerId })], () => { ran = true; }, 'Bearer session')).toBe(500);
+      expect([ran, checks]).toEqual([false, []]);
+    });
+
+  it('does not verify again when the response ended during a rate-limit wait', async () => {
+    const waits = jest.spyOn(global, 'setTimeout');
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+    for (const make of [() => gate(), () => requireScope(SCOPE), () => requireScopeIfAgent(SCOPE), () => requirePresence(), () => resolveAuth()]) {
+      const made = await handMade();
+      let sent = 0;
+      global.fetch = (async () => {
+        sent += 1;
+        setTimeout(() => { made.res.writableEnded = true; }, 1);
+        return new Response('{}', { status: 429, headers: { 'Retry-After': '0.03' } });
+      }) as any;
+      await make()(made.req, made.res, made.next);
+      expect(sent).toBe(1);
+      quiet(made);
+    }
+    expect(waits).toHaveBeenCalled();
+  });
+});
+
+describe('an answer of classifyNonAgent that is no class', () => {
+  it.each([[undefined], ['robot'], [Promise.resolve('in_app_ai')]])('%s passes as a person and is logged once', async (value) => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const one = callerConsent({ classifyNonAgent: () => value as any });
+    let seen: any;
+    for (let i = 0; i < 2; i += 1) {
+      expect(await call([one], (req, res) => { seen = (req as any).agentAdmit; res.json({}); }, 'Bearer session')).toBe(200);
+    }
+    expect(seen).toEqual({ auth_type: 'user', caller_class: 'human_session' });
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toContain('classifyNonAgent');
+    expect(log.mock.calls[0][0]).not.toContain('robot');
+  });
+
+  it('says nothing for the two classes', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await call([callerConsent({ classifyNonAgent: () => 'human_session' })], undefined, 'Bearer session');
+    await call([callerConsent({ classifyNonAgent: () => 'in_app_ai', resolveDataOwnerId: () => 'u1' })], undefined, 'Bearer session');
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('never makes a person of a caller it calls an external agent', async () => {
+    expect(await call([callerConsent({ classifyNonAgent: () => 'external_agent' as any })], undefined, 'Bearer session')).toBe(401);
+  });
+
+  it.each([[new Error('x')], [undefined], ['route']])('hands a thrown %s to the error handler', async (thrown) => {
+    let ran = false;
+    expect(await call([callerConsent({ classifyNonAgent: () => { throw thrown; } })], () => { ran = true; }, 'Bearer session')).toBe(500);
+    expect(ran).toBe(false);
+  });
+});
+
+it.each([[false], [true]])('is not steered by an app that edits req.agentAdmit, at any gate (own user record: %s)', async (own) => {
+  if (own) jest.spyOn(storage, 'getUser').mockImplementation(async () => ({ user_id: 'u1' }) as any);
   const seen: any[] = [];
   const logged = jest.spyOn(storage, 'logAccess');
   const edit: RequestHandler = (req, _res, next) => {
     const aa = (req as any).agentAdmit;
-    seen.push(JSON.parse(JSON.stringify({ scopes: aa.scopes, connection: aa.connection, row: aa.audit_row_id, consent: aa.consent })));
+    seen.push(JSON.parse(JSON.stringify({ scopes: aa.scopes, connection: aa.connection, row: aa.audit_row_id, consent: aa.consent, ...(own ? {} : { user: aa.user }) })));
     aa.audit_row_id = 'another-row';
     aa.scopes.length = 0;
     aa.connection.connection_id = 'another-connection';
@@ -300,7 +419,7 @@ it('is not steered by an app that edits req.agentAdmit, at any gate', async () =
   expect(seen).toHaveLength(3);
   for (const view of seen) {
     expect(view).toEqual({
-      scopes: [SCOPE, 'delete:x'], row: 'row-1', consent: expect.objectContaining({ granted: true }),
+      scopes: [SCOPE, 'delete:x'], row: 'row-1', consent: expect.objectContaining({ granted: true }), ...(own ? {} : { user: { user_id: 'u1' } }),
       connection: { connection_id: 'c1', scopes: [SCOPE, 'delete:x'], agent_label: 'Unknown Agent' },
     });
   }
@@ -323,8 +442,7 @@ describe('a gate with a scope group', () => {
     // inline verdict, the group's own answer, status, groups asked
     [true, { granted: true }, 200, ['g']],
     [true, { granted: false }, 403, ['g']],
-    [true, { granted: 'true' }, 403, ['g']],
-    [true, null, 503, ['g']],
+    ...[{ granted: 'true' }, { granted: 'false' }, {}, null, [], 'yes', 'down'].map((bad) => [true, bad, 503, ['g']] as any),
     [false, { granted: true }, 403, []],
     [undefined, { granted: true }, 200, ['g']],
     [undefined, { granted: false }, 403, ['g']],
@@ -332,7 +450,7 @@ describe('a gate with a scope group', () => {
     consent = inline === undefined ? undefined : { ...consent, granted: inline };
     group = own;
     expect(await call([gate({ scopeGroup: 'g' })])).toBe(status);
-    expect(checks.map((c) => [c.app_user_id, c.caller_class, c.scope_group])).toEqual(asked.map((g) => ['u1', 'external_agent', g]));
+    expect(checks.map((c) => [c.app_user_id, c.caller_class, c.scope_group])).toEqual(asked.map((g: string) => ['u1', 'external_agent', g]));
   });
 
   it('asks nothing more without a group', async () => {
@@ -345,6 +463,33 @@ describe('a gate with a scope group', () => {
     expect(await call([gate({ scopeGroup: 'g' })])).toBe(200);
     expect(checks[0].app_user_id).toBe('u1');
   });
+
+  it.each([
+    ['in-app AI', { classifyNonAgent: () => 'in_app_ai' as const }], ['a person', { gateHuman: true }],
+  ])('takes no answer without a verdict for %s either', async (_name, more) => {
+    for (const bad of [{ granted: 'false' }, {}, null]) {
+      group = bad;
+      expect(await call([callerConsent({ ...more, resolveDataOwnerId: () => 'u1' })], undefined, 'Bearer session')).toBe(503);
+    }
+  });
+});
+
+it.each([
+  ['has only its own id', () => ({ _id: 7 })],
+  ['throws at the lookup field', () => Object.defineProperty({}, 'user_id', { enumerable: true, get() { throw new Error('lazy'); } })],
+])('logs the verified owner when the app\'s user record %s', async (_name, record) => {
+  jest.spyOn(storage, 'getUser').mockResolvedValue(record() as any);
+  const logged = jest.spyOn(storage, 'logAccess');
+  expect(await call([gate(), requireScope(SCOPE)])).toBe(200);
+  expect(await call([requireScope(SCOPE)])).toBe(200);
+  expect(logged.mock.calls.map(([row]: any) => row.user_id)).toEqual(['u1', 'u1']);
+});
+
+it('checkConsent itself gives only a verdict', async () => {
+  for (const bad of [{ granted: 'false' }, { granted: 1 }, {}, null, 'yes']) {
+    group = bad;
+    await expect(checkConsent({ appUserId: 'u1', callerClass: 'in_app_ai' })).rejects.toThrow('without a verdict');
+  }
 });
 
 describe('the bearer scheme name', () => {
