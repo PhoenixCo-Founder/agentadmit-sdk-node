@@ -418,6 +418,17 @@ describe('an answer of classifyNonAgent that is no class', () => {
     const thrown = { code: 7 };
     await callerConsent({ classifyNonAgent: () => { throw thrown; } })(req, res, next);
     expect(next.mock.calls[0][0]).toMatchObject({ message: 'classifyNonAgent failed', cause: thrown });
+    expect(JSON.stringify(next.mock.calls[0][0])).toBe('{}');
+  });
+
+  it('hands over a reason that cannot even be looked at', async () => {
+    const { req, res, next } = await handMade();
+    req.headers = {};
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    await callerConsent({ classifyNonAgent: () => { throw proxy; } })(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(next.mock.calls[0][0].message).toBe('classifyNonAgent failed');
   });
 
   it.each([[true, 200], [false, 403]])('waits for an async classifier: in-app AI, granted %s', async (granted, status) => {

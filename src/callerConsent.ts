@@ -134,7 +134,17 @@ async function resolveOwner(
  * reads `undefined`, 'route' and 'router' as "go on".
  */
 function callbackError(name: string, thrown: unknown): Error {
-  return thrown instanceof Error ? thrown : Object.assign(new Error(`${name} failed`), { cause: thrown });
+  try {
+    if (thrown instanceof Error) return thrown;
+  } catch {
+    // A value that cannot even be looked at is wrapped like any other.
+  }
+  // Not enumerable, as on a native error: serializing it must not print the value.
+  return Object.defineProperty(new Error(`${name} failed`), 'cause', {
+    value: thrown,
+    writable: true,
+    configurable: true,
+  });
 }
 
 /**
