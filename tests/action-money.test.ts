@@ -386,6 +386,51 @@ describe('a failing option fails the call', () => {
   });
 });
 
+describe('failures that name their reason', () => {
+  it.each([{ currency: 'USD' }, { amount: '50.00' }, { amount: null, currency: 'USD' }])('money without an amount or a currency is missing: %j', (money) => {
+    let err: any;
+    try {
+      requestTelemetry(fakeReq(), 'write:payments', { actionMoney: money as any });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ActionMoneyOptionError);
+    expect(err.reason).toBe('missing');
+  });
+
+  it('direct telemetry: a rejected Promise before a throwing getter does not go unhandled', async () => {
+    const fetchMock = mockFetch({ active: true });
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const telemetry: any = {
+        scope_used: 'write:payments',
+        action_amount: Promise.reject(new Error('late')),
+        get action_currency() { throw new Error('getter'); },
+      };
+      await expect(validateAgentToken('ag_at_x', telemetry)).rejects.toThrow('getter');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+});
+
+describe('the summary is cut between characters, in UTF-16 units', () => {
+  const a = 'a'.repeat(199);
+  it.each([
+    ['an emoji across the boundary', `${a}\u{1F600}z`, a],
+    ['an emoji that ends at the boundary', `${a.slice(1)}\u{1F600}z`, `${a.slice(1)}\u{1F600}`],
+    ['plain text', 'a'.repeat(300), 'a'.repeat(200)],
+    ['a space at the cut', `${a} next`, a],
+    ['short text', '  Pay invoice 1042  ', 'Pay invoice 1042'],
+  ])('%s', (_name, given, expected) => {
+    expect(requestTelemetry(fakeReq(), 'write:payments', { actionSummary: given })?.action_summary).toBe(expected);
+  });
+});
+
 describe('the hosted 400 invalid_fields answer', () => {
   const REFUSAL = {
     error: 'invalid_request',
@@ -410,8 +455,20 @@ describe('the hosted 400 invalid_fields answer', () => {
     await requireScope('write:payments', { actionMoney: { amount: '50', currency: 'USD' } })(fakeReq(), res, next);
     expect(res.statusCode).toBe(500);
     expect(res.body.error).toBe('server_error');
-    expect(res.body.error_description).toContain('action_amount');
+    // Fixed words and the field name; the hosted free text stays with the app.
+    expect(res.body.error_description).toBe('The authorization service refused action field(s) action_amount');
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { error: 'invalid_request', invalid_fields: ['token'] },
+    { error: 'invalid_request', invalid_fields: ['action_amount', 'free text'] },
+    { error: 'other', invalid_fields: ['action_amount'] },
+  ])('a list that names anything but action fields keeps the earlier path: %j', async (answer) => {
+    mockFetch(answer, 400);
+    const err = await validateAgentToken('ag_at_x', { scope_used: 'write:payments' }).catch((e) => e);
+    expect(err).not.toBeInstanceOf(ActionFieldsRejectedError);
+    expect(err.message).toBe('Verification service returned 400');
   });
 
   it('a 400 without invalid_fields keeps the earlier path', async () => {

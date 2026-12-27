@@ -298,16 +298,14 @@ async function introspectWithRetry(
   // the hosted service judges the form and answers 400 invalid_fields.
   // Each read once: a getter on a caller-built telemetry object cannot give
   // one value to the check and another to the body.
-  const actionAmount = telemetry?.action_amount;
-  const actionCurrency = telemetry?.action_currency;
-  const actionPayee = telemetry?.action_payee;
+  // A real Promise gets its rejection handler as it is read, so a getter that
+  // throws after it cannot leave it unhandled.
+  const actionAmount = settleRejection(telemetry?.action_amount);
+  const actionCurrency = settleRejection(telemetry?.action_currency);
+  const actionPayee = settleRejection(telemetry?.action_payee);
   // The shared wire boundary (also for callers that build telemetry
   // themselves): a value JSON would drop or change is refused before any
   // request, never sent as an action without money. null = not sent.
-  for (const v of [actionAmount, actionCurrency, actionPayee]) {
-    // A real Promise gets a rejection handler before it is refused.
-    if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
-  }
   for (const v of [actionAmount, actionCurrency, actionPayee]) {
     if (v !== undefined && v !== null && !jsonKeepsValue(v)) throw new ActionMoneyOptionError('bad_value');
   }
@@ -496,6 +494,13 @@ const METHOD_MAX = 20;
 const ATTESTATION_MAX = 120;
 const DIGEST_MAX = 128;
 const SUMMARY_MAX = 200;
+/**
+ * The names the hosted verify route can list in `invalid_fields` for an
+ * action field: its own three, and the action-sessions names it refuses on
+ * verify. They reach the agent, so a 400 naming anything else keeps the
+ * earlier path.
+ */
+const ACTION_FIELD_NAMES: ReadonlySet<unknown> = new Set(['action_amount', 'action_currency', 'action_payee', 'amount', 'currency', 'payee']);
 
 /** Request header an agent sets on its retry after the human confirmed. */
 export const ACTION_ATTESTATION_HEADER = 'x-agentadmit-action-attestation';
@@ -559,6 +564,12 @@ function isThenable(v: unknown): boolean {
   return v !== null && (typeof v === 'object' || typeof v === 'function') && typeof (v as any).then === 'function';
 }
 
+/** The value unchanged; a real Promise gets a rejection handler, because it is refused and never awaited. */
+function settleRejection<T>(v: T): T {
+  if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
+  return v;
+}
+
 type ActionMoneyFailure = 'threw' | 'async' | 'not_object' | 'missing' | 'no_request' | 'bad_value';
 
 /**
@@ -603,13 +614,9 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
         const m = money as Record<string, unknown>;
         // Each member read once; a Promise member gets a rejection handler
         // at once (it fails below as bad_value) so it cannot go unhandled.
-        const settle = (v: unknown): unknown => {
-          if (isThenable(v) && utilTypes.isPromise(v)) (v as Promise<unknown>).catch(() => undefined);
-          return v;
-        };
-        amount = settle(m.amount);
-        currency = settle(m.currency);
-        payee = settle(m.payee);
+        amount = settleRejection(m.amount);
+        currency = settleRejection(m.currency);
+        payee = settleRejection(m.payee);
       }
     }
   } catch (err) {
@@ -627,6 +634,18 @@ function applyActionMoney(telemetry: VerifyTelemetry, req: Request | undefined, 
   telemetry.action_amount = amount as string;
   telemetry.action_currency = currency as string;
   if (payee !== undefined && payee !== null) telemetry.action_payee = payee as string;
+}
+
+/**
+ * The summary as it is sent: trimmed and cut to the hosted limit, which
+ * counts UTF-16 code units as JavaScript does, never inside a surrogate pair
+ * (2.2.0), and trimmed again at the cut.
+ */
+function capSummary(summary: string): string {
+  const text = summary.trim();
+  if (text.length <= SUMMARY_MAX) return text;
+  const splitsPair = /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(SUMMARY_MAX - 1, SUMMARY_MAX + 1));
+  return text.slice(0, splitsPair ? SUMMARY_MAX - 1 : SUMMARY_MAX).trimEnd();
 }
 
 /** Build telemetry from an Express request (+ optional enforced scope). */
@@ -661,7 +680,7 @@ export function requestTelemetry(
         summary = undefined;
       }
       if (typeof summary === 'string' && summary.trim()) {
-        telemetry.action_summary = summary.trim().slice(0, SUMMARY_MAX);
+        telemetry.action_summary = capSummary(summary);
       }
     }
   }
@@ -892,7 +911,7 @@ export async function validateAgentToken(
       // earlier path.
       const errData = ((await response.json().catch(() => null)) ?? {}) as Record<string, unknown>;
       const fields = typeof errData === 'object' ? errData?.invalid_fields : undefined;
-      if (Array.isArray(fields) && fields.length > 0 && fields.every((f) => typeof f === 'string')) {
+      if (errData?.error === 'invalid_request' && Array.isArray(fields) && fields.length > 0 && fields.every((f) => ACTION_FIELD_NAMES.has(f))) {
         throw new ActionFieldsRejectedError(
           fields as string[],
           typeof errData.error_description === 'string' ? errData.error_description : null,

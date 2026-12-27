@@ -185,7 +185,9 @@ export class ActionFieldsRejectedError extends Error {
   readonly description: string | null;
 
   constructor(invalidFields: string[], description: string | null) {
-    super(`The authorization service refused action field(s) ${invalidFields.join(', ')}${description ? `: ${description}` : ''}`);
+    // Fixed words and the field names only: `requireScope` answers the agent
+    // with this message, and the hosted description stays on `description`.
+    super(`The authorization service refused action field(s) ${invalidFields.join(', ')}`);
     this.name = 'ActionFieldsRejectedError';
     this.invalidFields = invalidFields;
     this.description = description;
