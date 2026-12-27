@@ -45,6 +45,7 @@ import {
   getBearerToken,
   rememberVerifiedCall,
   requestTelemetry,
+  responseIsOver,
   validateAgentToken,
   VerifyTelemetry,
 } from './auth';
@@ -73,7 +74,11 @@ export interface CallerConsentOptions {
   /** For the external_agent path, require this scope (403 if not granted). */
   requiredScope?: string;
 
-  /** Optional finer-than-class consent group for the ledger check. */
+  /**
+   * Optional finer-than-class consent group. A permitted agent call then also
+   * asks the Consent Ledger for this group (one more hosted call, counted like
+   * any consent check).
+   */
   scopeGroup?: string;
 
   /**
@@ -155,11 +160,14 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
         telemetry.consent_first = true;
         ctx = await validateAgentToken(token, telemetry);
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         if (err instanceof VerifyRefusedError) {
           return res.status(403).json(err.payload);
         }
         return res.status(401).json({ error: 'invalid_token', error_description: err.message });
       }
+
+      if (responseIsOver(res)) return;
 
       // Consent first (Patent FIG. 3: the class consent decision precedes
       // scope evaluation). Checking scope first leaked granted-scope state and
@@ -167,21 +175,23 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       // hosted service omits the verdict when its consent read fails (designed
       // degraded mode), so an absent or malformed verdict is resolved through
       // the Consent Ledger — never treated as a grant.
+      //
+      // The inline verdict is the class-wide one: a verify call has no scope
+      // group. An inline refusal stands; after an inline grant a gate with a
+      // scope group asks the Ledger for that group too, because the data owner
+      // may have switched it off.
       let consent = ctx.consent;
-      if (!consent || typeof consent.granted !== 'boolean') {
-        const config = getConfig();
-        const owner = (ctx.user as any)?.[config.user_lookup_field];
-        if (!owner || typeof owner !== 'string') {
-          return res.status(503).json({
-            error: 'consent_unavailable',
-            error_description: 'introspection carried no consent verdict and no resolvable data owner',
-          });
-        }
+      const stated = typeof consent?.granted === 'boolean';
+      if (!consent || !stated || (consent.granted && options.scopeGroup !== undefined)) {
         try {
-          consent = await checkConsent({ appUserId: owner, callerClass: 'external_agent', scopeGroup: options.scopeGroup });
+          consent = await checkConsent({
+            appUserId: ctx.app_user_id as string, callerClass: 'external_agent', scopeGroup: options.scopeGroup,
+          });
         } catch (err: any) {
+          if (responseIsOver(res)) return;
           return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
         }
+        if (responseIsOver(res)) return;
       }
       if (consent.granted !== true) {
         return res.status(403).json({
@@ -219,9 +229,11 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       try {
         verdict = await checkConsent({ appUserId: owner, callerClass: 'in_app_ai', scopeGroup: options.scopeGroup });
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         // Fail closed: an unreachable or erroring ledger denies, never allows.
         return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
       }
+      if (responseIsOver(res)) return;
       if (!verdict.granted) {
         return res.status(403).json({ error: 'consent_not_granted', caller_class: 'in_app_ai', source: verdict.source });
       }
@@ -242,8 +254,10 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       try {
         verdict = await checkConsent({ appUserId: owner, callerClass: 'human_session', scopeGroup: options.scopeGroup });
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
       }
+      if (responseIsOver(res)) return;
       if (!verdict.granted) {
         return res.status(403).json({ error: 'consent_not_granted', caller_class: 'human_session', source: verdict.source });
       }

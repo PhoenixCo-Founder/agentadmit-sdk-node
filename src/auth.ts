@@ -41,6 +41,8 @@ export function getBearerToken(req: Request): string | null {
 }
 
 export interface AgentContext {
+  /** The hosted service's identifier for the data owner (2.2.0), whatever `user` looks like. */
+  app_user_id?: string;
   auth_type: 'agent' | 'user';
   user: Record<string, any>;
   connection: Record<string, any> | null;
@@ -1034,6 +1036,9 @@ export async function validateAgentToken(
 
   return {
     user,
+    // The identifier the hosted service knows the data owner by (2.2.0),
+    // whatever the app's own user record looks like.
+    app_user_id: userId,
     connection,
     scopes,
     ...(consent !== undefined ? { consent } : {}),
@@ -1048,22 +1053,53 @@ export async function validateAgentToken(
   };
 }
 
-const verifiedCalls = new WeakMap<Request, { res: Response; token: string; telemetry: string; ctx: AgentAdmitContextLike }>();
+type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
+
+/** Who the access log names: read once, when the call was verified. */
+type LoggedCaller = { connectionId?: string; userId?: string; agentLabel?: string };
+
+type VerifiedCall = { res: Response; token: string; telemetry: string; ctx: AgentAdmitContextLike; caller: LoggedCaller };
+
+const verifiedCalls = new WeakMap<Request, VerifiedCall>();
 
 /**
  * The response is still to be sent and its client is there. Anything that
  * cannot say so (a hand-made response object) counts as over.
  */
 function callIsLive(res: Response): boolean {
-  return res.writableEnded === false && !res.destroyed;
+  return res.writableEnded === false && res.destroyed === false;
 }
 
-type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
+/**
+ * Somebody else answered this request, or its client left, while a gate was
+ * waiting for the hosted service. The gate then neither answers nor goes on:
+ * the caller may already be trying again.
+ */
+export function responseIsOver(res: Response): boolean {
+  return res.writableEnded === true || res.destroyed === true;
+}
 
 /** Everything a verify call declares, except that it asked for consent first. */
 function telemetryKey(telemetry: VerifyTelemetry | undefined): string {
   const { consent_first: _consentFirst, ...declared } = telemetry ?? {};
   return JSON.stringify(declared, Object.keys(declared).sort());
+}
+
+function loggedCaller(ctx: AgentAdmitContextLike): LoggedCaller {
+  return {
+    connectionId: ctx.connection?.connection_id,
+    userId: ctx.user?.[getConfig().user_lookup_field],
+    agentLabel: ctx.connection?.agent_label,
+  };
+}
+
+/**
+ * A copy of everything the SDK wrote, with `scopes` and `connection.scopes`
+ * one list as in a fresh context. `user` is the app's own record and stays it.
+ */
+function copyContext(ctx: AgentAdmitContextLike): AgentAdmitContextLike {
+  const { user, ...own } = ctx;
+  return { user, ...structuredClone(own) };
 }
 
 /**
@@ -1078,9 +1114,14 @@ export function rememberVerifiedCall(
   telemetry: VerifyTelemetry,
   ctx: AgentAdmitContextLike,
 ): void {
-  // A copy: the app may edit what it finds on req.agentAdmit.
-  const kept = { ...ctx, scopes: [...ctx.scopes] };
-  verifiedCalls.set(req, { res, token, telemetry: telemetryKey(telemetry), ctx: kept });
+  if (!callIsLive(res)) return;
+  const call: VerifiedCall = {
+    res, token, telemetry: telemetryKey(telemetry), ctx: copyContext(ctx), caller: loggedCaller(ctx),
+  };
+  verifiedCalls.set(req, call);
+  const forget = () => { if (verifiedCalls.get(req) === call) verifiedCalls.delete(req); };
+  res.once('finish', forget);
+  res.once('close', forget);
 }
 
 /** The consent gate's answer when it declared exactly this call, else a new verify. */
@@ -1088,10 +1129,13 @@ async function verifiedContext(
   req: Request,
   token: string,
   telemetry: VerifyTelemetry | undefined,
-): Promise<AgentAdmitContextLike> {
+): Promise<{ ctx: AgentAdmitContextLike; caller: LoggedCaller }> {
   const call = verifiedCalls.get(req);
-  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) return call.ctx;
-  return validateAgentToken(token, telemetry);
+  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) {
+    return { ctx: copyContext(call.ctx), caller: call.caller };
+  }
+  const ctx = await validateAgentToken(token, telemetry);
+  return { ctx, caller: loggedCaller(ctx) };
 }
 
 const reportedRows = new WeakMap<Response, Set<string>>();
@@ -1145,6 +1189,7 @@ export function requirePresence() {
 
     try {
       const ctx = await validateAgentToken(token, requestTelemetry(req));
+      if (responseIsOver(res)) return;
       if (!presenceVerified(ctx)) {
         return res.status(403).json({
           error: 'presence_required',
@@ -1155,6 +1200,7 @@ export function requirePresence() {
       (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
       next();
     } catch (err: any) {
+      if (responseIsOver(res)) return;
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
       }
@@ -1184,7 +1230,8 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       // The verify call carries scope_used (1.10.0 telemetry) — the hosted
       // service records the exercised scope and refuses ungranted ones
       // itself; the local check below stays as defense in depth.
-      const ctx = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      const { ctx, caller } = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
           error: 'insufficient_scope',
@@ -1193,11 +1240,13 @@ export function requireScope(scope: string, options?: ScopeOptions) {
         });
       }
 
-      await logAccess(ctx, scope, req);
+      await logAccess(caller, scope, req);
+      if (responseIsOver(res)) return;
       (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
       if (options?.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       next();
     } catch (err: any) {
+      if (responseIsOver(res)) return;
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
       }
@@ -1223,7 +1272,8 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     }
 
     try {
-      const ctx = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      const { ctx, caller } = await verifiedContext(req, token, requestTelemetry(req, scope, options));
+      if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
           error: 'insufficient_scope',
@@ -1232,11 +1282,13 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
         });
       }
 
-      await logAccess(ctx, scope, req);
+      await logAccess(caller, scope, req);
+      if (responseIsOver(res)) return;
       (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
       if (options?.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       next();
     } catch (err: any) {
+      if (responseIsOver(res)) return;
       if (err instanceof VerifyRefusedError) {
         return res.status(403).json(err.payload);
       }
@@ -1264,9 +1316,11 @@ export function resolveAuth() {
     if (token.startsWith(config.token_prefix_access)) {
       try {
         const ctx = await validateAgentToken(token, requestTelemetry(req));
+        if (responseIsOver(res)) return;
         (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
         return next();
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         if (err instanceof VerifyRefusedError) {
           return res.status(403).json(err.payload);
         }
@@ -1298,21 +1352,20 @@ export function resolveAuth() {
  * Write audit log entry.
  */
 async function logAccess(
-  ctx: { connection: Record<string, any> | null; user: Record<string, any> },
+  caller: LoggedCaller,
   scope: string,
   req: Request,
 ): Promise<void> {
   try {
-    const config = getConfig();
     const storage = getStorage();
     await storage.logAccess({
       timestamp: new Date(),
-      connection_id: ctx.connection?.connection_id || 'unknown',
-      user_id: ctx.user?.[config.user_lookup_field] || 'unknown',
+      connection_id: caller.connectionId || 'unknown',
+      user_id: caller.userId || 'unknown',
       scope_used: scope,
       resource: req.path,
       method: req.method,
-      agent_label: ctx.connection?.agent_label || 'Unknown Agent',
+      agent_label: caller.agentLabel || 'Unknown Agent',
     });
   } catch (err) {
     console.error('[AgentAdmit] Audit log failed:', err);

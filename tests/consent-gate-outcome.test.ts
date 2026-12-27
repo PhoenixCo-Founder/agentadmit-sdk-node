@@ -12,7 +12,8 @@ import express, { RequestHandler } from 'express';
 
 import { loadConfig } from '../src/config';
 import { callerConsent } from '../src/callerConsent';
-import { requireScope } from '../src/auth';
+import { requirePresence, requireScope, requireScopeIfAgent, resolveAuth, setStorage } from '../src/auth';
+import { MemoryStorage } from '../src/storage';
 
 const SCOPE = 'write:x';
 const realFetch = global.fetch;
@@ -20,6 +21,9 @@ const realFetch = global.fetch;
 let verifies: any[];
 let outcomes: any[];
 let consent: any;
+let checks: any[];
+let storage: MemoryStorage;
+let group: any;
 let outcomeStatus: number;
 
 beforeEach(() => {
@@ -30,8 +34,11 @@ beforeEach(() => {
     '    category: X', '    role: user',
   ].join('\n'));
   loadConfig(path);
+  setStorage(storage = new MemoryStorage());
   verifies = [];
   outcomes = [];
+  checks = [];
+  group = { granted: true, source: 'setting' };
   consent = { caller_class: 'external_agent', granted: true, source: 'setting', evaluated_at: 'x' };
   outcomeStatus = 201;
   global.fetch = (async (url: any, init: any) => {
@@ -41,9 +48,13 @@ beforeEach(() => {
     if (body.token) {
       verifies.push(body);
       return answer({
-        active: true, user_id: 'u1', connection_id: 'c1', scopes: consent.granted ? [SCOPE, 'delete:x'] : [],
-        consent, ...(consent.granted ? { audit_row_id: `row-${verifies.length}` } : {}),
+        active: true, user_id: 'u1', connection_id: 'c1', scopes: consent?.granted !== false ? [SCOPE, 'delete:x'] : [],
+        ...(consent ? { consent } : {}), ...(consent?.granted !== false ? { audit_row_id: `row-${verifies.length}` } : {}),
       });
+    }
+    if (body.app_user_id) {
+      checks.push(body);
+      return group ? answer(group) : answer({ error: 'consent_unavailable' }, 503);
     }
     outcomes.push([String(url).split('/').slice(-2)[0], body.outcome, body.status_class]);
     return answer({ error: 'refused' }, outcomeStatus);
@@ -158,62 +169,182 @@ describe('a scope gate behind the consent gate', () => {
 
     verifies = [];
     await call([gate()], (req, res) => { kept = { req, res }; res.json({}); });
-    await new Promise<void>((resolve) => { void requireScope(SCOPE)(kept.req, kept.res, () => resolve()); });
+    const next = jest.fn();
+    await requireScope(SCOPE)(kept.req, kept.res, next);
     expect(verifies).toHaveLength(2);
+    expect(next).not.toHaveBeenCalled();
   });
 });
 
-describe('a call that ended while it was being verified', () => {
-  it.each([
-    ['the client left', (res: any) => { res.destroy(); }],
-    ['a timeout answered', (res: any) => { res.status(504).end(); }],
-  ])('keeps no record when %s', async (_name, end) => {
-    let after = -1;
+describe('a call that ended while a gate was waiting', () => {
+  const ways: [string, (res: any) => void][] = [
+    ['the client left', (res) => { res.destroy(); }],
+    ['a timeout answered', (res) => { res.status(504).end(); }],
+  ];
+  const gates: [string, () => RequestHandler, string][] = [
+    ['callerConsent', () => gate(), 'token'],
+    ['callerConsent, at the group check', () => gate({ scopeGroup: 'g' }), 'app_user_id'],
+    ['callerConsent for in-app AI', () => callerConsent({
+      classifyNonAgent: () => 'in_app_ai', resolveDataOwnerId: () => 'u1',
+    }), 'app_user_id'],
+    ['callerConsent for a person', () => callerConsent({ gateHuman: true, resolveDataOwnerId: () => 'u1' }), 'app_user_id'],
+    ['requireScope', () => requireScope(SCOPE, { reportOutcome: true }), 'token'],
+    ['requireScopeIfAgent', () => requireScopeIfAgent(SCOPE), 'token'],
+    ['requirePresence', () => requirePresence(), 'token'],
+    ['resolveAuth', () => resolveAuth(), 'token'],
+  ];
+  const cases = ways.flatMap(([way, end]) => gates.flatMap(([name, make, at]) =>
+    ['allowed', 'refused', 'failed'].map((then) => [name, way, then, end, make, at] as const)));
+
+  it.each(cases)('%s: %s, then the hosted answer is %s', async (name, _way, then, end, make, at) => {
     const hosted = global.fetch;
     let current: any;
+    let waited = false;
+    let threw: unknown;
+    let ran = false;
+    let sentAfter = 0;
     global.fetch = (async (url: any, init: any) => {
-      if (verifies.length === 0 && JSON.parse(init.body).token) {
+      if (at in JSON.parse(init.body)) {
         end(current.res);
         await new Promise((resolve) => setTimeout(resolve, 20)); // finish and close have fired
+        waited = true;
+        current.res.json = () => { sentAfter += 1; };
+        if (then === 'failed') throw new Error('hosted is down');
+        if (then === 'refused') { consent = { ...consent, granted: false }; group = { granted: false }; }
       }
       return hosted(url, init);
     }) as any;
-    const done = new Promise<void>((resolve) => {
-      void call([
-        (req, res, next) => { current = { req, res }; next(); },
-        gate({ reportOutcome: false }),
-        requireScope(SCOPE),
-      ], () => { after = verifies.length; resolve(); }).catch(() => undefined);
-    });
-    await done;
-    expect(after).toBe(2);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    const watched: RequestHandler = async (req, res, next) => {
+      current = { req, res };
+      try { await (make() as any)(req, res, next); } catch (err) { threw = err; }
+    };
+    const person = name.endsWith('AI') || name.endsWith('person');
+    await call([watched], () => { ran = true; }, person ? 'Bearer session' : undefined).catch(() => undefined);
+    for (let i = 0; i < 200 && !waited; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect({ waited, ran, sentAfter, threw }).toEqual({ waited: true, ran: false, sentAfter: 0, threw: undefined });
+    expect(outcomes).toEqual([]);
   });
 });
 
-it('keeps no record it cannot see the end of (a hand-made response object)', async () => {
+it.each([[{}], [{ writableEnded: false }], [{ destroyed: false }]])(
+  'keeps no record for a response that cannot say it is live: %j', async (res: any) => {
+    const req: any = { headers: { authorization: 'Bearer ag_at_x' }, path: '/x', method: 'POST' };
+    let passed = 0;
+    await gate({ reportOutcome: false })(req, res, () => { passed += 1; });
+    await requireScope(SCOPE)(req, res, () => { passed += 1; });
+    expect([passed, verifies.length]).toEqual([2, 2]);
+  });
+
+it.each(['finish', 'close'])('lets go of the record at %s', async (event) => {
+  const deleted = jest.spyOn(WeakMap.prototype, 'delete');
+  const { EventEmitter } = await import('events');
+  const res: any = Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false });
   const req: any = { headers: { authorization: 'Bearer ag_at_x' }, path: '/x', method: 'POST' };
-  const res: any = {};
   await gate({ reportOutcome: false })(req, res, () => undefined);
-  await requireScope(SCOPE)(req, res, () => undefined);
+  res.emit(event);
+  expect(deleted).toHaveBeenCalledWith(req);
+  await requireScope(SCOPE)(req, res, () => undefined); // the flags still say live
   expect(verifies).toHaveLength(2);
 });
 
-it('is not steered by an app that edits req.agentAdmit', async () => {
-  let seen: any;
+/** A response whose flags the test sets; no event fires unless the test emits it. */
+async function handMade() {
+  const { EventEmitter } = await import('events');
+  const res: any = Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false, json: jest.fn() });
+  res.status = () => res;
+  const req: any = { headers: { authorization: 'Bearer ag_at_x' }, path: '/x', method: 'POST' };
+  return { req, res, next: jest.fn() };
+}
+
+it.each(['writableEnded', 'destroyed'])('%s alone ends the record and stops the chain', async (flag) => {
+  const { req, res, next } = await handMade();
+  await gate()(req, res, next);
+  expect(next).toHaveBeenCalledTimes(1);
+  res[flag] = true; // no event has fired yet
+  await requireScope(SCOPE)(req, res, next);
+  await gate()(req, res, next);
+  expect(next).toHaveBeenCalledTimes(1);
+  expect(res.json).not.toHaveBeenCalled();
+  verifies = [];
+  await requireScope(SCOPE)(req, (await handMade()).res, next); // a live response is another call
+  expect(verifies).toHaveLength(1);
+});
+
+it.each([['requireScope', requireScope], ['requireScopeIfAgent', requireScopeIfAgent]])(
+  '%s stops when the response ended while the access log was written', async (_name, make) => {
+    const { req, res, next } = await handMade();
+    jest.spyOn(storage, 'logAccess').mockImplementation(async () => { res.writableEnded = true; });
+    await make(SCOPE)(req, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).not.toHaveBeenCalled();
+  });
+
+it('is not steered by an app that edits req.agentAdmit, at any gate', async () => {
+  const seen: any[] = [];
+  const logged = jest.spyOn(storage, 'logAccess');
   const edit: RequestHandler = (req, _res, next) => {
     const aa = (req as any).agentAdmit;
+    seen.push(JSON.parse(JSON.stringify({ scopes: aa.scopes, connection: aa.connection, row: aa.audit_row_id, consent: aa.consent })));
     aa.audit_row_id = 'another-row';
     aa.scopes.length = 0;
+    aa.connection.connection_id = 'another-connection';
+    aa.connection.agent_label = 'Another';
+    aa.consent.granted = false;
+    aa.user.user_id = 'another-user';
     next();
   };
-  await call([gate(), edit, requireScope(SCOPE, { reportOutcome: true })], (req, res) => {
-    seen = (req as any).agentAdmit;
-    res.json({});
-  });
-  expect(seen.scopes).toContain(SCOPE);
+  const scope = () => requireScope(SCOPE, { reportOutcome: true });
+  await call([gate(), edit, scope(), edit, scope(), edit]);
   expect(verifies).toHaveLength(1);
+  expect(seen).toHaveLength(3);
+  for (const view of seen) {
+    expect(view).toEqual({
+      scopes: [SCOPE, 'delete:x'], row: 'row-1', consent: expect.objectContaining({ granted: true }),
+      connection: { connection_id: 'c1', scopes: [SCOPE, 'delete:x'], agent_label: 'Unknown Agent' },
+    });
+  }
+  expect(logged.mock.calls.map(([row]: any) => [row.connection_id, row.user_id, row.agent_label]))
+    .toEqual([['c1', 'u1', 'Unknown Agent'], ['c1', 'u1', 'Unknown Agent']]);
   expect(outcomes).toEqual([['row-1', 'executed', '2xx']]);
+});
+
+it('hands every gate the app\'s own user record, not a copy', async () => {
+  class User { user_id = 'u1'; greet() { return 'hi'; } }
+  const user = new User();
+  jest.spyOn(storage, 'getUser').mockResolvedValue(user as any);
+  let seen: any;
+  await call([gate(), requireScope(SCOPE)], (req, res) => { seen = (req as any).agentAdmit.user; res.json({}); });
+  expect(seen).toBe(user);
+});
+
+describe('a gate with a scope group', () => {
+  it.each([
+    // inline verdict, the group's own answer, status, groups asked
+    [true, { granted: true }, 200, ['g']],
+    [true, { granted: false }, 403, ['g']],
+    [true, { granted: 'true' }, 403, ['g']],
+    [true, null, 503, ['g']],
+    [false, { granted: true }, 403, []],
+    [undefined, { granted: true }, 200, ['g']],
+    [undefined, { granted: false }, 403, ['g']],
+  ])('inline %s, group %j: %i', async (inline, own, status, asked) => {
+    consent = inline === undefined ? undefined : { ...consent, granted: inline };
+    group = own;
+    expect(await call([gate({ scopeGroup: 'g' })])).toBe(status);
+    expect(checks.map((c) => [c.app_user_id, c.caller_class, c.scope_group])).toEqual(asked.map((g) => ['u1', 'external_agent', g]));
+  });
+
+  it('asks nothing more without a group', async () => {
+    expect(await call([gate()])).toBe(200);
+    expect(checks).toEqual([]);
+  });
+
+  it('asks for the hosted owner, whatever the app\'s user record holds', async () => {
+    jest.spyOn(storage, 'getUser').mockResolvedValue({ _id: 7 } as any);
+    expect(await call([gate({ scopeGroup: 'g' })])).toBe(200);
+    expect(checks[0].app_user_id).toBe('u1');
+  });
 });
 
 describe('the bearer scheme name', () => {
