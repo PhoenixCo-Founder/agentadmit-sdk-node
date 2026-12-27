@@ -134,7 +134,7 @@ async function resolveOwner(
  * reads `undefined`, 'route' and 'router' as "go on".
  */
 function callbackError(name: string, thrown: unknown): Error {
-  return thrown instanceof Error ? thrown : new Error(`${name} failed: ${String(thrown)}`);
+  return thrown instanceof Error ? thrown : Object.assign(new Error(`${name} failed`), { cause: thrown });
 }
 
 /**
@@ -157,7 +157,14 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
     let callerClass: CallerClass;
     try {
       callerClass = classifyCaller(req, options);
+      // The option is synchronous by type; plain JavaScript may still pass an
+      // async one, and its answer counts, not the Promise.
+      if (typeof (callerClass as any)?.then === 'function') {
+        callerClass = await callerClass;
+        if (responseIsOver(res)) return;
+      }
     } catch (err) {
+      if (responseIsOver(res)) return;
       return next(callbackError('classifyNonAgent', err));
     }
     if (!CALLER_CLASSES.includes(callerClass) && !unknownClassLogged) {
@@ -165,7 +172,7 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       // The value itself is not printed: it may come from a credential.
       console.error(
         `[AgentAdmit] classifyNonAgent returned a value (${typeof callerClass}) that is neither 'human_session' nor ` +
-        "'in_app_ai'; such callers are treated as human sessions. An async classifier is not supported.",
+        "'in_app_ai'; such callers are treated as human sessions.",
       );
     }
 

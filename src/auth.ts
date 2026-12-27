@@ -470,6 +470,7 @@ export async function reportOutcome(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ outcome, status_class: statusClass ?? null }),
+    redirect: 'manual', // a followed redirect's page is no receipt
   });
   let data: any = {};
   try {

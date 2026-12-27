@@ -138,6 +138,19 @@ describe('callerConsent({ reportOutcome: true })', () => {
     expect(outcomes).toEqual([]);
   });
 
+  it('takes no redirect for a receipt', async () => {
+    const hosted = global.fetch;
+    let redirect: any;
+    global.fetch = (async (url: any, init: any) => {
+      if (String(url).endsWith('/outcome')) redirect = init.redirect;
+      return hosted(url, init);
+    }) as any;
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    outcomeStatus = 302;
+    expect(await call([gate()])).toBe(200);
+    expect([redirect, log.mock.calls.length]).toEqual(['manual', 1]);
+  });
+
   it('keeps the answer and logs when a report is refused', async () => {
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     outcomeStatus = 409;
@@ -338,8 +351,8 @@ describe('a wait on the app\'s own code that outlives the response', () => {
     quiet(made);
   });
 
-  it.each(paths.flatMap(([name, more]) => [new Error('db'), undefined, 'route', 'router'].map((thrown) => [name, thrown, more] as const)))(
-    'callerConsent for %s hands a rejected owner lookup (%s) to the error handler', async (_n, thrown, more) => {
+  it.each(paths.flatMap(([name, more]) => [new Error('db'), undefined, 'route', 'router', Object.create(null)].map((thrown, i) => [name, i, more, thrown] as const)))(
+    'callerConsent for %s hands a rejected owner lookup (%i) to the error handler', async (_n, _i, more, thrown) => {
       let ran = false;
       const resolveDataOwnerId = () => Promise.reject(thrown);
       expect(await call([callerConsent({ ...more, resolveDataOwnerId })], () => { ran = true; }, 'Bearer session')).toBe(500);
@@ -367,7 +380,7 @@ describe('a wait on the app\'s own code that outlives the response', () => {
 });
 
 describe('an answer of classifyNonAgent that is no class', () => {
-  it.each([[undefined], ['robot'], [Promise.resolve('in_app_ai')]])('%s passes as a person and is logged once', async (value) => {
+  it.each([[undefined], ['robot'], [Promise.resolve('robot')]])('%s passes as a person and is logged once', async (value) => {
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const one = callerConsent({ classifyNonAgent: () => value as any });
     let seen: any;
@@ -391,11 +404,41 @@ describe('an answer of classifyNonAgent that is no class', () => {
     expect(await call([callerConsent({ classifyNonAgent: () => 'external_agent' as any })], undefined, 'Bearer session')).toBe(401);
   });
 
-  it.each([[new Error('x')], [undefined], ['route']])('hands a thrown %s to the error handler', async (thrown) => {
+  it.each([[new Error('x')], [undefined], ['route'], [Object.create(null)]].flatMap(([thrown]) =>
+    [() => { throw thrown; }, () => Promise.reject(thrown)]).map((fn, i) => [i, fn] as const),
+  )('hands a thrown or rejected reason (%i) to the error handler', async (_i, classifyNonAgent) => {
     let ran = false;
-    expect(await call([callerConsent({ classifyNonAgent: () => { throw thrown; } })], () => { ran = true; }, 'Bearer session')).toBe(500);
+    expect(await call([callerConsent({ classifyNonAgent: classifyNonAgent as any })], () => { ran = true; }, 'Bearer session')).toBe(500);
     expect(ran).toBe(false);
   });
+
+  it('keeps what the app threw as the cause', async () => {
+    const { req, res, next } = await handMade();
+    req.headers = {};
+    const thrown = { code: 7 };
+    await callerConsent({ classifyNonAgent: () => { throw thrown; } })(req, res, next);
+    expect(next.mock.calls[0][0]).toMatchObject({ message: 'classifyNonAgent failed', cause: thrown });
+  });
+
+  it.each([[true, 200], [false, 403]])('waits for an async classifier: in-app AI, granted %s', async (granted, status) => {
+    group = { granted };
+    const classifyNonAgent = (async () => 'in_app_ai') as any;
+    let seen: any;
+    expect(await call([callerConsent({ classifyNonAgent, resolveDataOwnerId: () => 'u1' })], (req, res) => {
+      seen = (req as any).agentAdmit.caller_class;
+      res.json({});
+    }, 'Bearer session')).toBe(status);
+    expect(seen).toBe(granted ? 'in_app_ai' : undefined);
+    expect(checks).toHaveLength(1);
+  });
+
+  it.each([['an answer', async () => 'human_session'], ['a rejection', async () => { throw new Error('x'); }]])(
+    'stops when the response ended during an async classifier: %s', async (_n, then) => {
+      const { req, res, next } = await handMade();
+      req.headers = {};
+      await callerConsent({ classifyNonAgent: (() => { res.writableEnded = true; return then(); }) as any })(req, res, next);
+      expect(next).not.toHaveBeenCalled();
+    });
 });
 
 it.each([[false], [true]])('is not steered by an app that edits req.agentAdmit, at any gate (own user record: %s)', async (own) => {
