@@ -471,12 +471,15 @@ export async function reportOutcome(
     body: JSON.stringify({ outcome, status_class: statusClass ?? null }),
     redirect: 'manual', // a followed redirect's page is no receipt
   });
-  let data: any = {};
+  let data: any = null;
   try {
     data = await response.json();
   } catch {}
   if (!response.ok) {
     throw new Error(data?.error_description || data?.error || `Outcome report failed with HTTP ${response.status}`);
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`Outcome report answered HTTP ${response.status} with an unreadable receipt; it may have been stored`);
   }
   return {
     outcome_row_id: String(data.outcome_row_id),
