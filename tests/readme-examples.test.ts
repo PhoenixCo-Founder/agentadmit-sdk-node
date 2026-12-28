@@ -17,6 +17,7 @@ let outcomes: any[];
 let granted: boolean;
 let inline: boolean; // the verify answer carries the consent verdict
 let ledger: number; // the status of the Consent Ledger
+let scopes: string[];
 
 beforeEach(() => {
   process.chdir(mkdtempSync(join(tmpdir(), 'aa-readme-')));
@@ -26,6 +27,7 @@ beforeEach(() => {
   granted = true;
   inline = true;
   ledger = 200;
+  scopes = ['read:orders', 'create:orders'];
   global.fetch = (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
     if (body.app_user_id) return new Response(JSON.stringify({ granted, source: 'user' }), { status: ledger });
@@ -35,7 +37,7 @@ beforeEach(() => {
     }
     verifies.push(body);
     return new Response(JSON.stringify({
-      active: true, user_id: 'u1', connection_id: 'c1', scopes: ['read:orders', 'create:orders'],
+      active: true, user_id: 'u1', connection_id: 'c1', scopes,
       ...(inline ? { consent: { caller_class: 'external_agent', granted, source: 'user' } } : {}), audit_row_id: `row-${verifies.length}`,
     }));
   }) as any;
@@ -98,8 +100,6 @@ test('the Next.js example answers an agent by consent, then scope, and says when
   });
   const module = { exports: {} as any };
   new Function('require', 'exports', 'getOrders', outputText)(() => require('../src/index'), module.exports, async (owner: string) => [owner]);
-  require('../src/index').loadConfig('agentadmit.yaml');
-  require('../src/index').setStorage(new (require('../src/index').MemoryStorage)());
   const ask = async (authorization?: string) => {
     let said: any = 'the regular user path';
     const res = { status: (code: number) => ({ json: (body: any) => { said = [code, body.error]; } }), json: (body: any) => { said = body; } };
@@ -109,6 +109,9 @@ test('the Next.js example answers an agent by consent, then scope, and says when
   for (const scheme of ['Bearer ', 'bearer ', 'Bearer  ']) expect(await ask(`${scheme}ag_at_x`)).toEqual({ orders: ['u1'] });
   expect(verifies[0]).toMatchObject({ scope_used: 'read:orders', consent_first: true });
   for (const other of [undefined, 'Bearer session']) expect(await ask(other)).toBe('the regular user path');
+  scopes = ['create:orders'];
+  expect(await ask('Bearer ag_at_x')).toEqual([403, 'insufficient_scope']);
+  scopes = ['read:orders'];
   inline = false;
   expect(await ask('Bearer ag_at_x')).toEqual({ orders: ['u1'] });
   ledger = 503;

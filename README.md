@@ -127,8 +127,12 @@ Nothing else in the SDK's API changed. If you cannot upgrade right away, write y
 ## Next.js API Routes
 
 ```typescript
-// pages/api/orders.ts (or app/api/orders/route.ts)
-import { validateAgentToken, checkConsent, getConfig, VerifyRefusedError } from '@agentadmit/sdk';
+// pages/api/orders.ts
+import {
+  loadConfig, createStorage, setStorage, validateAgentToken, checkConsent, getConfig, VerifyRefusedError,
+} from '@agentadmit/sdk';
+
+setStorage(createStorage(loadConfig('agentadmit.yaml'))); // once, when the module loads
 
 export default async function handler(req, res) {
   const token = req.headers.authorization?.match(/^bearer\s+(.*)$/i)?.[1].trim();
@@ -166,6 +170,8 @@ export default async function handler(req, res) {
   // ... your existing auth
 }
 ```
+
+This is a Pages Router handler. In the App Router, export a function per method (`export async function GET(request)`), read the header with `request.headers.get('authorization')` and answer with `Response.json(body, { status })`; the checks stay the same.
 
 This example does not carry a confirmation: a call whose scope is confirm-each-time stays refused. Use the Express middleware for such a route, or send the fields named in [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation) yourself.
 

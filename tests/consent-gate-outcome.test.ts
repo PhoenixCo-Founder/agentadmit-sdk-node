@@ -258,18 +258,19 @@ describe('a scope gate behind the consent gate', () => {
       });
 
     it.each([
-      ['another owner', { user_id: 'u2' }, { granted: true, source: 'setting' }],
-      ['a refusal of its own', { consent: { granted: false, source: 'late' } }, { granted: false, source: 'late' }],
-    ])('takes nothing over for %s', async (_what, changed, expected) => {
+      ['another owner', { user_id: 'u2' }, 401],
+      ['a refusal of its own', { consent: { granted: false, source: 'late' } }, 403],
+    ])('ends the call for %s, before a scope answer', async (_what, changed, expected) => {
       const plain = global.fetch;
       global.fetch = (async (url: any, init: any) => {
-        verdict = JSON.parse(init.body).action_summary ? changed : {};
+        verdict = JSON.parse(init.body).action_summary ? { ...changed, scopes: [] } : {};
         return plain(url, init);
       }) as any;
       group = { granted: true, source: 'group_setting' };
-      expect(await call([callerConsent({ scopeGroup: 'money' }), pay], keep)).toBe(200);
-      expect(seen.caller_class).toBeUndefined();
-      expect(seen.consent).toMatchObject(expected);
+      seen = undefined;
+      expect(await call([callerConsent({ scopeGroup: 'money' }), pay], keep)).toBe(expected);
+      expect(verifies).toHaveLength(2);
+      expect(seen).toBeUndefined();
     });
 
     it('takes nothing over for another token of the same owner', async () => {
@@ -300,6 +301,27 @@ describe('a scope gate behind the consent gate', () => {
       expect(verifies).toHaveLength(2);
       expect(seen).toMatchObject({ caller_class: 'external_agent', consent: { source: 'group_setting' }, audit_row_id: 'row-2' });
     });
+
+  it.each([['resolveAuth', () => resolveAuth()], ['requirePresence', () => requirePresence()]])(
+    '%s behind a consent gate ends the call when its own answer refuses consent or names another owner', async (_name, make) => {
+      for (const [changed, expected] of [[{ consent: { granted: false, source: 'late' } }, 403], [{ user_id: 'u2' }, 401]] as const) {
+        verdict = { presence: { verified: true } };
+        const change: RequestHandler = (req, _res, next) => {
+          delete req.headers['x-agentadmit-action-attestation'];
+          verdict = { ...verdict, ...changed };
+          next();
+        };
+        const ran = jest.fn();
+        expect(await call([callerConsent(), change, make()], (_req, res) => { ran(); res.json({}); },
+          undefined, false, { 'X-AgentAdmit-Action-Attestation': 'asess_1' })).toBe(expected);
+        expect(ran).not.toHaveBeenCalled();
+      }
+    });
+
+  it('a scope gate without a consent gate in front goes by the scope alone, as before', async () => {
+    verdict = { consent: { granted: false, source: 'setting' } };
+    expect(await call([requireScope(SCOPE)])).toBe(200);
+  });
 
   it('an agent-only scope gate behind the consent gate refuses a caller without a token', async () => {
     for (const authorization of ['', 'Bearer session']) {

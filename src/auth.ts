@@ -1196,10 +1196,11 @@ function followVerifiedCall(
 }
 
 /**
- * A verify call of a gate's own. Behind a consent gate that let the same owner
- * and token through, the context keeps what that gate settled: the caller class
- * and its consent decision, which may be a scope group's from the Ledger. An
- * explicit refusal in the new answer stands.
+ * A verify call of a gate's own. Behind a consent gate that let the same token
+ * through, the context keeps what that gate settled: the caller class and its
+ * consent decision, which may be a scope group's from the Ledger. The call ends
+ * when the new answer refuses consent or names another owner, whose consent
+ * nobody asked for.
  */
 async function verifyBehindGate(
   req: Request, res: Response, token: string, telemetry: VerifyTelemetry | undefined,
@@ -1207,7 +1208,12 @@ async function verifyBehindGate(
   const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
   const outer = verifiedCalls.get(req);
   if (!outer || outer.res !== res || outer.token !== token || !callIsLive(res)) return ctx;
-  if (!ctx.app_user_id || outer.ctx.app_user_id !== ctx.app_user_id || ctx.consent?.granted === false) return ctx;
+  if (outer.ctx.app_user_id !== ctx.app_user_id) throw new Error('Two verify answers for this call name different users');
+  if (ctx.consent?.granted === false) {
+    throw new VerifyRefusedError('consent_not_granted', {
+      error: 'consent_not_granted', caller_class: 'external_agent', source: ctx.consent.source,
+    });
+  }
   const settled = { caller_class: 'external_agent', consent: structuredClone(outer.ctx.consent) };
   return { ...ctx, ...settled };
 }
