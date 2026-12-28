@@ -1095,9 +1095,12 @@ type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
 /** Who the access log names: read once, when the call was verified. */
 type LoggedCaller = { connectionId?: string; userId?: string; agentLabel?: string };
 
-type VerifiedCall = { res: Response; token: string; scope?: string; telemetry: string; ctx: AgentAdmitContextLike; caller: LoggedCaller };
+type VerifiedCall = { res: Response; token: string; telemetry: string; request: string; ctx: AgentAdmitContextLike; caller: LoggedCaller };
 
 const verifiedCalls = new WeakMap<Request, VerifiedCall>();
+
+/** Behind a consent gate, the last verified call a gate let through. */
+const latestCalls = new WeakMap<Request, VerifiedCall>();
 
 /**
  * The response is still to be sent and its client is there. Anything that
@@ -1120,6 +1123,12 @@ export function responseIsOver(res: Response): boolean {
 function telemetryKey(telemetry: VerifyTelemetry | undefined): string {
   const { consent_first: _consentFirst, ...declared } = telemetry ?? {};
   return JSON.stringify(declared, Object.keys(declared).sort());
+}
+
+/** What a verify call says about the request alone: no scope, no action. */
+function requestKey(telemetry: VerifyTelemetry | undefined): string {
+  const { endpoint, method, action_attestation_id, request_digest } = telemetry ?? {};
+  return JSON.stringify([endpoint, method, action_attestation_id, request_digest]);
 }
 
 function loggedCaller(ctx: AgentAdmitContextLike): LoggedCaller {
@@ -1157,32 +1166,58 @@ export function rememberVerifiedCall(
 ): void {
   if (!callIsLive(res)) return;
   const call: VerifiedCall = {
-    res, token, scope: telemetry.scope_used, telemetry: telemetryKey(telemetry), ctx: copyContext(ctx), caller: loggedCaller(ctx),
+    res, token, telemetry: telemetryKey(telemetry), request: requestKey(telemetry), ctx: copyContext(ctx), caller: loggedCaller(ctx),
   };
   verifiedCalls.set(req, call);
-  const forget = () => { if (verifiedCalls.get(req) === call) verifiedCalls.delete(req); };
+  latestCalls.set(req, call);
+  const forget = () => {
+    if (verifiedCalls.get(req) === call) {
+      verifiedCalls.delete(req);
+      latestCalls.delete(req);
+    }
+  };
   res.once('finish', forget);
   res.once('close', forget);
 }
 
 /**
- * The consent gate's answer when it declared exactly this call, else a new
- * verify. With `anyScope` (a gate that enforces none) its scope may be any.
+ * A scope gate behind the consent gate let this call through: a presence gate
+ * further in goes by its answer, so the audit row and a spent confirmation on
+ * `req.agentAdmit` stay those of the last verify call.
  */
+function followVerifiedCall(
+  req: Request, res: Response, token: string, telemetry: VerifyTelemetry | undefined, ctx: AgentAdmitContextLike, caller: LoggedCaller,
+): void {
+  const outer = verifiedCalls.get(req);
+  if (!outer || outer.res !== res || outer.token !== token || !callIsLive(res)) return;
+  latestCalls.set(req, {
+    res, token, telemetry: telemetryKey(telemetry), request: requestKey(telemetry), ctx: copyContext(ctx), caller,
+  });
+}
+
+/** The consent gate's answer when it declared exactly this call, else a new verify. */
 async function verifiedContext(
   req: Request,
   res: Response,
   token: string,
   telemetry: VerifyTelemetry | undefined,
-  anyScope = false,
 ): Promise<{ ctx: AgentAdmitContextLike; caller: LoggedCaller }> {
   const call = verifiedCalls.get(req);
-  const declared = anyScope && call?.scope ? { ...telemetry, scope_used: call.scope } : telemetry;
-  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(declared)) {
+  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) {
     return { ctx: copyContext(call.ctx), caller: call.caller };
   }
   const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
   return { ctx, caller: loggedCaller(ctx) };
+}
+
+/** For a gate that enforces no scope: the last call a gate let through, whatever scope it named. */
+async function latestContext(req: Request, res: Response, token: string): Promise<AgentAdmitContextLike> {
+  const telemetry = requestTelemetry(req);
+  const call = latestCalls.get(req);
+  if (call && callIsLive(call.res) && call.token === token && call.request === requestKey(telemetry)) {
+    return copyContext(call.ctx);
+  }
+  return validateAgentToken(token, telemetry, () => responseIsOver(res));
 }
 
 const reportedRows = new WeakMap<Response, Set<string>>();
@@ -1235,7 +1270,7 @@ export function requirePresence() {
     }
 
     try {
-      const { ctx } = await verifiedContext(req, res, token, requestTelemetry(req), true);
+      const ctx = await latestContext(req, res, token);
       if (responseIsOver(res)) return;
       if (!presenceVerified(ctx)) {
         return res.status(403).json({
@@ -1277,7 +1312,8 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       // The verify call carries scope_used (1.10.0 telemetry) — the hosted
       // service records the exercised scope and refuses ungranted ones
       // itself; the local check below stays as defense in depth.
-      const { ctx, caller } = await verifiedContext(req, res, token, requestTelemetry(req, scope, options));
+      const telemetry = requestTelemetry(req, scope, options);
+      const { ctx, caller } = await verifiedContext(req, res, token, telemetry);
       if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
@@ -1290,6 +1326,7 @@ export function requireScope(scope: string, options?: ScopeOptions) {
       await logAccess(caller, scope, req);
       if (responseIsOver(res)) return;
       (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
+      followVerifiedCall(req, res, token, telemetry, ctx, caller);
       if (options?.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       next();
     } catch (err: any) {
@@ -1319,7 +1356,8 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
     }
 
     try {
-      const { ctx, caller } = await verifiedContext(req, res, token, requestTelemetry(req, scope, options));
+      const telemetry = requestTelemetry(req, scope, options);
+      const { ctx, caller } = await verifiedContext(req, res, token, telemetry);
       if (responseIsOver(res)) return;
       if (!ctx.scopes.includes(scope)) {
         return res.status(403).json({
@@ -1332,6 +1370,7 @@ export function requireScopeIfAgent(scope: string, options?: ScopeOptions) {
       await logAccess(caller, scope, req);
       if (responseIsOver(res)) return;
       (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
+      followVerifiedCall(req, res, token, telemetry, ctx, caller);
       if (options?.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       next();
     } catch (err: any) {

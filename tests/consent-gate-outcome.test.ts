@@ -223,6 +223,34 @@ describe('a scope gate behind the consent gate', () => {
       expect(verifies).toHaveLength(2);
     });
 
+  it.each([['without a scope', callerConsent()], ['with one', gate()]])(
+    'a presence gate last keeps the row and the confirmation of the scope gate (consent gate %s)', async (_name, outer) => {
+      let seen: any;
+      const plain = global.fetch;
+      global.fetch = (async (url: any, init: any) => {
+        const summary = JSON.parse(init.body).action_summary;
+        verdict = { presence: { verified: true }, ...(summary ? { action_confirmation: { action_session_id: 'asess_1', consumed: true } } : {}) };
+        return plain(url, init);
+      }) as any;
+      const pay = requireScope(SCOPE, { actionSummary: 'Pay Alex $50' });
+      expect(await call([outer, pay, requirePresence()], (req, res) => { seen = (req as any).agentAdmit; res.json({}); })).toBe(200);
+      expect(verifies).toHaveLength(2);
+      expect(seen).toMatchObject({ audit_row_id: 'row-2', action_confirmation: { action_session_id: 'asess_1' } });
+    });
+
+  it('an agent-only scope gate behind the consent gate refuses a caller without a token', async () => {
+    for (const authorization of ['', 'Bearer session']) {
+      expect(await call([callerConsent({ requiredScope: SCOPE }), requireScope(SCOPE)], undefined, authorization)).toBe(401);
+    }
+    expect(verifies).toEqual([]);
+  });
+
+  it('reports its own row by the status of a refusal behind it, here a 503', async () => {
+    const down: RequestHandler = (_req, res) => { res.status(503).json({}); };
+    expect(await call([gate(), down])).toBe(503);
+    expect(outcomes).toEqual([['row-1', 'unknown', '5xx']]);
+  });
+
   it('reports its own row as failed when a gate behind it refuses, and only a refusing gate reports nothing', async () => {
     verdict = { scopes: [SCOPE] };
     expect(await call([gate(), requireScope('delete:x', { reportOutcome: true })])).toBe(403);

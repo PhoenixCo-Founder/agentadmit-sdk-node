@@ -128,26 +128,37 @@ Nothing else in the SDK's API changed. If you cannot upgrade right away, write y
 
 ```typescript
 // pages/api/orders.ts (or app/api/orders/route.ts)
-import { validateAgentToken, checkConsent, getConfig } from '@agentadmit/sdk';
+import { validateAgentToken, checkConsent, getConfig, VerifyRefusedError } from '@agentadmit/sdk';
 
 export default async function handler(req, res) {
   const token = req.headers.authorization?.replace('Bearer ', '');
-  const config = getConfig();
 
-  if (token?.startsWith(config.token_prefix_access)) {
-    const ctx = await validateAgentToken(token);
-    // The data owner's consent for external agents. Without a clear verdict,
-    // ask the Consent Ledger; an error there must end the request.
-    const consent = ctx.consent
-      ?? await checkConsent({ appUserId: ctx.app_user_id, callerClass: 'external_agent' });
-    if (consent.granted !== true) {
-      return res.status(403).json({ error: 'consent_not_granted' });
-    }
-    if (!ctx.scopes.includes('read:orders')) {
-      return res.status(403).json({ error: 'insufficient_scope' });
+  if (token?.startsWith(getConfig().token_prefix_access)) {
+    let owner: string | undefined;
+    try {
+      // Declares the scope this call exercises, and has consent decided first.
+      const ctx = await validateAgentToken(token, {
+        scope_used: 'read:orders', endpoint: '/api/orders', method: req.method, consent_first: true,
+      });
+      owner = ctx.app_user_id;
+      if (!owner) throw new Error('verify named no user');
+      // The data owner's consent for external agents. Without a clear verdict,
+      // ask the Consent Ledger; an error there ends the request.
+      const consent = ctx.consent
+        ?? await checkConsent({ appUserId: owner, callerClass: 'external_agent' });
+      if (consent.granted !== true) {
+        return res.status(403).json({ error: 'consent_not_granted' });
+      }
+      if (!ctx.scopes.includes('read:orders')) {
+        return res.status(403).json({ error: 'insufficient_scope' });
+      }
+    } catch (err) {
+      // The token is valid but this call is refused: the agent gets the reason.
+      if (err instanceof VerifyRefusedError) return res.status(403).json(err.payload);
+      return res.status(401).json({ error: 'invalid_token' });
     }
     // Agent path
-    return res.json({ orders: await getOrders(ctx.app_user_id) });
+    return res.json({ orders: await getOrders(owner) });
   }
 
   // Regular user path
@@ -170,25 +181,28 @@ async function handleToolCall(name, args) {
   delete args.agentadmit_token;
   if (!token) throw new Error('agentadmit_token required');
   
-  // 2. Validate via AgentAdmit hosted service
-  const ctx = await validateAgentToken(token);
+  // 2. The scope of this tool; a tool without one is refused
+  const required = SCOPE_MAP[name];
+  if (!required) throw new Error(`Unknown tool '${name}'`);
 
-  // 3. The data owner's consent for external agents. Without a clear verdict,
-  //    ask the Consent Ledger; an error there must end the call.
+  // 3. Verify, declaring that scope; the hosted service decides consent first.
+  //    A refused call throws, a confirm-each-time scope included.
+  const ctx = await validateAgentToken(token, { scope_used: required, consent_first: true });
+  if (!ctx.app_user_id) throw new Error('verify named no user');
+
+  // 4. The data owner's consent for external agents, then the scope. Without a
+  //    clear verdict, ask the Consent Ledger; an error there ends the call.
   const consent = ctx.consent
     ?? await checkConsent({ appUserId: ctx.app_user_id, callerClass: 'external_agent' });
   if (consent.granted !== true) throw new Error('consent_not_granted');
+  if (!ctx.scopes.includes(required)) throw new Error(`Missing scope '${required}'`);
 
-  // 4. Check scope for this tool
-  const required = SCOPE_MAP[name];
-  if (required && !ctx.scopes.includes(required)) {
-    throw new Error(`Missing scope '${required}'`);
-  }
-  
   // 5. Run the tool
   return TOOL_HANDLERS[name](args, ctx);
 }
 ```
+
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest`, `action_summary` and, on the retry, the agent's `action_attestation_id` (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 For **HTTP transport** (Express-based MCP servers), use the full SDK middleware. The agent sends the token via `Authorization: Bearer` header, same as any HTTP API.
 
@@ -390,6 +404,9 @@ app.post(
   handler,
 );
 ```
+
+In these notes "verify" is this middleware's own verify call. The consent gate in
+front has verified the token once before it, without the scope.
 
 - Each value is a string in one accepted form, and the SDK sends it exactly
   as you give it: nothing is trimmed, re-cased, rounded or converted. The
@@ -638,13 +655,13 @@ Consent is orthogonal to revocation: a denied verdict means your app returns its
 Connections authorized on the AgentAdmit hosted consent page can require a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
 
 ```typescript
-import { callerConsent, requirePresence, presenceVerified } from '@agentadmit/sdk';
+import { callerConsent, requirePresence, requireScope, presenceVerified } from '@agentadmit/sdk';
 
 // Gate a sensitive route on a presence-verified connection (403 otherwise):
 app.post('/api/transfers', callerConsent({ requiredScope: 'write:transfers' }), requirePresence(), transferHandler);
 
 // Or branch on it yourself:
-app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), (req, res) => {
+app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), requireScope('read:workouts'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   if (!presenceVerified(ctx)) {
     // connection was minted without a human presence ceremony
@@ -756,7 +773,7 @@ Pass an optional `purpose` (1–300 characters) when generating a connection tok
 The verify response reports it back on every introspection, and it rides into your middleware context as `req.agentAdmit.purpose` — `undefined` when no purpose was declared:
 
 ```typescript
-app.get('/api/invoices', callerConsent({ requiredScope: 'read:invoices' }), (req, res) => {
+app.get('/api/invoices', callerConsent({ requiredScope: 'read:invoices' }), requireScope('read:invoices'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // Show it in your own audit views or connection lists:
   console.log(`Access under declared purpose: ${ctx.purpose ?? '(none declared)'}`);
@@ -781,7 +798,7 @@ It flows identically to `purpose`: recorded on the grant, reported back on verif
 The verify response reports it back on every introspection, and it rides into your middleware context as `req.agentAdmit.user_intent` — `undefined` when no intent was declared:
 
 ```typescript
-app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), (req, res) => {
+app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), requireScope('read:flights'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // Show it in your own audit views or connection lists:
   console.log(`Access under user-declared intent: ${ctx.user_intent ?? '(none declared)'}`);
@@ -797,7 +814,7 @@ On AgentAdmit's consent page the user says which agent app a connection is for a
 The verify response reports both on every introspection, and they ride into your middleware context as `req.agentAdmit.designated_agent` and `req.agentAdmit.agent_reported` (`undefined` when the connection carries none):
 
 ```typescript
-app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), (req, res) => {
+app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), requireScope('read:flights'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // { agent_id, name, source: 'user_declared', model: { model_id, name } | null }
   const named = ctx.designated_agent;
@@ -830,7 +847,7 @@ app.post('/api/orders', callerConsent({ requiredScope: 'create:orders', reportOu
 
 The option is on `callerConsent` since 2.2.0, and on `requireScope` and `requireScopeIfAgent`. The report goes out after the response has finished and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 2.2.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 2.2.0 on differ). Nothing is reported for a person, for in-app AI, or for a response that was cut off. A failed report is logged with `console.error`.
 
-A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only.
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported by the status of that refusal: `failed` for a 403, `unknown` for a 503. On a route where two gates verify for themselves, turn the option on at the last gate only.
 
 **Report by hand** with the audit row id of the verified call:
 

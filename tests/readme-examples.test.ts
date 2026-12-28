@@ -85,3 +85,21 @@ test("a person goes by the app's own sign-in", async () => {
   expect(await call('GET', false, { user_id: 'p1' })).toEqual([200, '{"orders":["p1"]}']);
   expect(verifies).toEqual([]);
 });
+
+test('the MCP example declares the scope, asks for consent first and runs only a permitted call', async () => {
+  const ran: string[] = [];
+  const handleToolCall = new Function(
+    'require', 'SCOPE_MAP', 'TOOL_HANDLERS', `${block('MCP Server Integration', 'javascript')}\nreturn handleToolCall;`,
+  )(() => require('../src/index'), { list: 'read:orders', wipe: 'delete:orders' }, { list: (_a: any, ctx: any) => ran.push(ctx.app_user_id) });
+  require('../src/index').loadConfig('agentadmit.yaml');
+  require('../src/index').setStorage(new (require('../src/index').MemoryStorage)());
+  await handleToolCall('list', { agentadmit_token: 'ag_at_x' });
+  expect(verifies[0]).toMatchObject({ scope_used: 'read:orders', consent_first: true });
+  await expect(handleToolCall('wipe', { agentadmit_token: 'ag_at_x' })).rejects.toThrow("Missing scope 'delete:orders'");
+  await expect(handleToolCall('other', { agentadmit_token: 'ag_at_x' })).rejects.toThrow('Unknown tool');
+  granted = false;
+  for (const tool of ['list', 'wipe']) {
+    await expect(handleToolCall(tool, { agentadmit_token: 'ag_at_x' })).rejects.toThrow('consent_not_granted');
+  }
+  expect(ran).toEqual(['u1']);
+});
