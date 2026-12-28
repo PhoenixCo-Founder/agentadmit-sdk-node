@@ -128,7 +128,7 @@ Nothing else in the SDK's API changed. If you cannot upgrade right away, write y
 
 ```typescript
 // pages/api/orders.ts (or app/api/orders/route.ts)
-import { validateAgentToken, getConfig } from '@agentadmit/sdk';
+import { validateAgentToken, checkConsent, getConfig } from '@agentadmit/sdk';
 
 export default async function handler(req, res) {
   const token = req.headers.authorization?.replace('Bearer ', '');
@@ -136,11 +136,18 @@ export default async function handler(req, res) {
 
   if (token?.startsWith(config.token_prefix_access)) {
     const ctx = await validateAgentToken(token);
+    // The data owner's consent for external agents. Without a clear verdict,
+    // ask the Consent Ledger; an error there must end the request.
+    const consent = ctx.consent
+      ?? await checkConsent({ appUserId: ctx.app_user_id, callerClass: 'external_agent' });
+    if (consent.granted !== true) {
+      return res.status(403).json({ error: 'consent_not_granted' });
+    }
     if (!ctx.scopes.includes('read:orders')) {
       return res.status(403).json({ error: 'insufficient_scope' });
     }
     // Agent path
-    return res.json({ orders: await getOrders(ctx.user.user_id) });
+    return res.json({ orders: await getOrders(ctx.app_user_id) });
   }
 
   // Regular user path
@@ -155,7 +162,7 @@ Building an MCP server in TypeScript/Node? AgentAdmit is the auth layer. MCP ser
 For **STDIO transport** (most MCP servers), the agent includes the token in tool arguments:
 
 ```javascript
-const { validateAgentToken } = require('@agentadmit/sdk');
+const { validateAgentToken, checkConsent } = require('@agentadmit/sdk');
 
 async function handleToolCall(name, args) {
   // 1. Extract token from tool arguments
@@ -165,14 +172,20 @@ async function handleToolCall(name, args) {
   
   // 2. Validate via AgentAdmit hosted service
   const ctx = await validateAgentToken(token);
-  
-  // 3. Check scope for this tool
+
+  // 3. The data owner's consent for external agents. Without a clear verdict,
+  //    ask the Consent Ledger; an error there must end the call.
+  const consent = ctx.consent
+    ?? await checkConsent({ appUserId: ctx.app_user_id, callerClass: 'external_agent' });
+  if (consent.granted !== true) throw new Error('consent_not_granted');
+
+  // 4. Check scope for this tool
   const required = SCOPE_MAP[name];
   if (required && !ctx.scopes.includes(required)) {
     throw new Error(`Missing scope '${required}'`);
   }
   
-  // 4. Run the tool
+  // 5. Run the tool
   return TOOL_HANDLERS[name](args, ctx);
 }
 ```
@@ -274,16 +287,23 @@ How a call flows:
    the call proceeds. The audit row names the confirmation.
 
 ```ts
-import { requireScope, ConfirmationRequiredError } from '@agentadmit/sdk';
+import { callerConsent, requireScope } from '@agentadmit/sdk';
 
 app.post(
   '/api/payments',
+  callerConsent(), // the data owner's consent; names no scope here
   requireScope('write:payments', {
     actionSummary: (req) => `Pay ${req.body.trainer} $${req.body.amount}`,
   }),
   handler,
 );
 ```
+
+`requireScope` does not read the data owner's consent, so `callerConsent()`
+stands in front. Give the scope to `requireScope` only: the consent gate sends
+no summary, and a confirmation asked for by its own scoped verify call would not
+cover it. The two gates verify the call separately, and each successful verify
+counts toward the daily limit on calls the user set.
 
 The 403 body an agent receives on the first call:
 
@@ -354,10 +374,11 @@ passkey signs. A call that is not a payment gives no `actionMoney`, and
 nothing about it changes.
 
 ```ts
-import { requireScope } from '@agentadmit/sdk';
+import { callerConsent, requireScope } from '@agentadmit/sdk';
 
 app.post(
   '/api/payments',
+  callerConsent(), // the data owner's consent; names no scope here
   requireScope('write:payments', {
     actionSummary: (req) => `Pay invoice ${req.body.invoice_id}`,
     actionMoney: (req) => ({
@@ -561,9 +582,9 @@ AgentAdmit can host per-user consent switches for three independent caller class
 
 ```typescript
 app.get('/api/workouts', requireScope('read:workouts'), async (req, res) => {
-  let { consent, user } = (req as any).agentAdmit;
+  let { consent, app_user_id } = (req as any).agentAdmit;
   if (!consent || typeof consent.granted !== 'boolean') {
-    consent = await checkConsent({ appUserId: user.user_id, callerClass: 'external_agent' }); // fail closed on error
+    consent = await checkConsent({ appUserId: app_user_id, callerClass: 'external_agent' }); // fail closed on error
   }
   if (consent.granted !== true) {
     return res.status(403).json({ error: 'consent_not_granted' });
@@ -592,10 +613,10 @@ For an agent the data owner is the user in its token (`req.agentAdmit.app_user_i
 What the gate does with an agent's call:
 
 - **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
-- **One verify call.** Since 2.2.0, `requireScope`, `requireScopeIfAgent` or `requirePresence` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or when it sends a summary, a body digest or money. Each successful verify counts toward the daily limit on calls the user set.
+- **One verify call.** Since 2.2.0, `requireScope`, `requireScopeIfAgent` or `requirePresence` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it enforces another scope, or a scope this gate did not name, and when it sends a summary or money. Each successful verify counts toward the daily limit on calls the user set.
 - **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scopeGroup` set, since 2.2.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
 - **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
-- **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 2.2.0 logged once as an error, without the value.
+- **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. `external_agent` for a request without an AgentAdmit token is refused with 401. A value that is none of the three is treated as a person's call, and since 2.2.0 logged once as an error, without the value.
 - **Errors in your own callbacks.** When `classifyNonAgent` or `resolveDataOwnerId` throws or rejects, the error goes to `next(err)` and the route does not run.
 - **A response that is over.** Since 2.2.0 the gate stops when the response has already ended or the client has left while it was waiting.
 
@@ -617,13 +638,13 @@ Consent is orthogonal to revocation: a denied verdict means your app returns its
 Connections authorized on the AgentAdmit hosted consent page can require a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
 
 ```typescript
-import { requirePresence, presenceVerified } from '@agentadmit/sdk';
+import { callerConsent, requirePresence, presenceVerified } from '@agentadmit/sdk';
 
 // Gate a sensitive route on a presence-verified connection (403 otherwise):
-app.post('/api/transfers', requirePresence(), transferHandler);
+app.post('/api/transfers', callerConsent({ requiredScope: 'write:transfers' }), requirePresence(), transferHandler);
 
 // Or branch on it yourself:
-app.get('/api/workouts', requireScope('read:workouts'), (req, res) => {
+app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), (req, res) => {
   const ctx = (req as any).agentAdmit;
   if (!presenceVerified(ctx)) {
     // connection was minted without a human presence ceremony
@@ -735,7 +756,7 @@ Pass an optional `purpose` (1–300 characters) when generating a connection tok
 The verify response reports it back on every introspection, and it rides into your middleware context as `req.agentAdmit.purpose` — `undefined` when no purpose was declared:
 
 ```typescript
-app.get('/api/invoices', requireScope('read:invoices'), (req, res) => {
+app.get('/api/invoices', callerConsent({ requiredScope: 'read:invoices' }), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // Show it in your own audit views or connection lists:
   console.log(`Access under declared purpose: ${ctx.purpose ?? '(none declared)'}`);
@@ -760,7 +781,7 @@ It flows identically to `purpose`: recorded on the grant, reported back on verif
 The verify response reports it back on every introspection, and it rides into your middleware context as `req.agentAdmit.user_intent` — `undefined` when no intent was declared:
 
 ```typescript
-app.get('/api/flights', requireScope('read:flights'), (req, res) => {
+app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // Show it in your own audit views or connection lists:
   console.log(`Access under user-declared intent: ${ctx.user_intent ?? '(none declared)'}`);
@@ -776,7 +797,7 @@ On AgentAdmit's consent page the user says which agent app a connection is for a
 The verify response reports both on every introspection, and they ride into your middleware context as `req.agentAdmit.designated_agent` and `req.agentAdmit.agent_reported` (`undefined` when the connection carries none):
 
 ```typescript
-app.get('/api/flights', requireScope('read:flights'), (req, res) => {
+app.get('/api/flights', callerConsent({ requiredScope: 'read:flights' }), (req, res) => {
   const ctx = (req as any).agentAdmit;
   // { agent_id, name, source: 'user_declared', model: { model_id, name } | null }
   const named = ctx.designated_agent;
@@ -807,7 +828,9 @@ Report the calls that change something: a payment, a write, a delete. A read nee
 app.post('/api/orders', callerConsent({ requiredScope: 'create:orders', reportOutcome: true }), handler);
 ```
 
-The option is on `callerConsent` since 2.2.0, and on `requireScope` and `requireScopeIfAgent`. The report goes out after the response has finished and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 2.2.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 2.2.0 on differ). Nothing is reported for a person, for in-app AI, for a call a gate refused, or for a response that was cut off. A call that two gates share has one report. A failed report is logged with `console.error`.
+The option is on `callerConsent` since 2.2.0, and on `requireScope` and `requireScopeIfAgent`. The report goes out after the response has finished and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 2.2.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 2.2.0 on differ). Nothing is reported for a person, for in-app AI, or for a response that was cut off. A failed report is logged with `console.error`.
+
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only.
 
 **Report by hand** with the audit row id of the verified call:
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (2.2.0)
+## 2.2.0 (2026-12)
 
 ### Added
 
@@ -10,7 +10,7 @@
 - `ActionMoney` type export.
 - `callerConsent({ reportOutcome: true })`: the consent gate can report the outcome of a permitted agent call, per route, off by default.
 - `app_user_id` on `req.agentAdmit`: the data owner's id as the hosted service knows it, whatever your storage returns as `user`.
-- README: the first example uses the consent gate, and there is a Configuration section.
+- README: every example of a route that serves a user's data uses the consent gate, and there is a Configuration section.
 
 ### Changed
 
@@ -21,8 +21,8 @@
 - Verify calls, consent checks and outcome reports follow no redirect. A configured API address has to be the final one.
 - `reportOutcome` rejects when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
 - A consent check answer without a true or false `granted` is refused with 503 `consent_unavailable`.
-- `classifyNonAgent` returning an unknown value is still treated as a person, now with one error line that does not print the value. An error thrown by it or by `resolveDataOwnerId` goes to `next(err)`.
-- The action summary is cut at 200 UTF-16 code units and never inside a character.
+- `classifyNonAgent` returning a value that is no caller class is still treated as a person, now with one error line that does not print the value. An error thrown by it or by `resolveDataOwnerId` goes to `next(err)`.
+- The action summary is cut at 200 UTF-16 code units and never splits a UTF-16 surrogate pair.
 
 ### Fixed
 

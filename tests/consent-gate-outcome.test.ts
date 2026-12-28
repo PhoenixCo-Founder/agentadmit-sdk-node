@@ -211,11 +211,31 @@ describe('a scope gate behind the consent gate', () => {
     expect(outcomes).toEqual([['row-1', 'executed', '2xx']]);
   });
 
+  it.each([['with a scope', gate()], ['without one', callerConsent({ reportOutcome: true })]])(
+    'answers a presence gate behind it %s, on the same row', async (_name, outer) => {
+      let seen: any;
+      verdict = { presence: { verified: true, method: 'webauthn' } };
+      expect(await call([outer, requirePresence()], (req, res) => { seen = (req as any).agentAdmit; res.json({}); })).toBe(200);
+      expect(verifies).toHaveLength(1);
+      expect(seen.audit_row_id).toBe('row-1');
+      verdict = {};
+      expect(await call([outer, requirePresence()])).toBe(403);
+      expect(verifies).toHaveLength(2);
+    });
+
+  it('reports its own row as failed when a gate behind it refuses, and only a refusing gate reports nothing', async () => {
+    verdict = { scopes: [SCOPE] };
+    expect(await call([gate(), requireScope('delete:x', { reportOutcome: true })])).toBe(403);
+    expect(verifies).toHaveLength(2);
+    expect(outcomes).toEqual([['row-1', 'failed', '4xx']]);
+  });
+
   it.each([
-    ['another scope', requireScope('delete:x')],
-    ['an action summary', requireScope(SCOPE, { actionSummary: 'Pay Alex $50' })],
-  ])('verifies itself when it declares %s', async (_name, inner) => {
-    await call([gate(), inner]);
+    ['another scope', [gate(), requireScope('delete:x')]],
+    ['a scope the gate did not name', [callerConsent(), requireScope('delete:x')]],
+    ['an action summary', [gate(), requireScope(SCOPE, { actionSummary: 'Pay Alex $50' })]],
+  ])('verifies itself when it declares %s', async (_name, gates) => {
+    await call(gates);
     expect(verifies).toHaveLength(2);
   });
 

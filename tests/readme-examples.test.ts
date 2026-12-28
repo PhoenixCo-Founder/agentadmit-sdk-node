@@ -30,7 +30,7 @@ beforeEach(() => {
     }
     verifies.push(body);
     return new Response(JSON.stringify({
-      active: true, user_id: 'u1', connection_id: 'c1', scopes: granted ? ['read:orders', 'create:orders'] : [],
+      active: true, user_id: 'u1', connection_id: 'c1', scopes: ['read:orders', 'create:orders'],
       consent: { caller_class: 'external_agent', granted, source: 'user' }, audit_row_id: `row-${verifies.length}`,
     }));
   }) as any;
@@ -72,7 +72,12 @@ test('an agent reads and writes as the user in its token, and only the write is 
 
 test('an agent whose data owner switched external agents off is refused', async () => {
   granted = false;
-  expect((await call('GET', true))[0]).toBe(403);
+  for (const method of ['GET', 'POST']) {
+    const [status, body] = await call(method, true);
+    expect([status, JSON.parse(body).error]).toEqual([403, 'consent_not_granted']);
+  }
+  expect(verifies.map((v) => v.consent_first)).toEqual([true, true]);
+  expect(outcomes).toEqual([]);
 });
 
 test("a person goes by the app's own sign-in", async () => {

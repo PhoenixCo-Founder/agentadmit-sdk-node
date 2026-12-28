@@ -479,7 +479,7 @@ export async function reportOutcome(
     throw new Error(data?.error_description || data?.error || `Outcome report failed with HTTP ${response.status}`);
   }
   // The hosted service names the row it stored and repeats the outcome.
-  if (!data?.outcome_row_id || typeof data.outcome_row_id !== 'string' || data.outcome !== outcome) {
+  if (typeof data?.outcome_row_id !== 'string' || !data.outcome_row_id.trim() || data.outcome !== outcome) {
     throw new Error(`Outcome report answered HTTP ${response.status} with an unreadable receipt; it may have been stored`);
   }
   return {
@@ -1095,7 +1095,7 @@ type AgentAdmitContextLike = Awaited<ReturnType<typeof validateAgentToken>>;
 /** Who the access log names: read once, when the call was verified. */
 type LoggedCaller = { connectionId?: string; userId?: string; agentLabel?: string };
 
-type VerifiedCall = { res: Response; token: string; telemetry: string; ctx: AgentAdmitContextLike; caller: LoggedCaller };
+type VerifiedCall = { res: Response; token: string; scope?: string; telemetry: string; ctx: AgentAdmitContextLike; caller: LoggedCaller };
 
 const verifiedCalls = new WeakMap<Request, VerifiedCall>();
 
@@ -1157,7 +1157,7 @@ export function rememberVerifiedCall(
 ): void {
   if (!callIsLive(res)) return;
   const call: VerifiedCall = {
-    res, token, telemetry: telemetryKey(telemetry), ctx: copyContext(ctx), caller: loggedCaller(ctx),
+    res, token, scope: telemetry.scope_used, telemetry: telemetryKey(telemetry), ctx: copyContext(ctx), caller: loggedCaller(ctx),
   };
   verifiedCalls.set(req, call);
   const forget = () => { if (verifiedCalls.get(req) === call) verifiedCalls.delete(req); };
@@ -1165,15 +1165,20 @@ export function rememberVerifiedCall(
   res.once('close', forget);
 }
 
-/** The consent gate's answer when it declared exactly this call, else a new verify. */
+/**
+ * The consent gate's answer when it declared exactly this call, else a new
+ * verify. With `anyScope` (a gate that enforces none) its scope may be any.
+ */
 async function verifiedContext(
   req: Request,
   res: Response,
   token: string,
   telemetry: VerifyTelemetry | undefined,
+  anyScope = false,
 ): Promise<{ ctx: AgentAdmitContextLike; caller: LoggedCaller }> {
   const call = verifiedCalls.get(req);
-  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) {
+  const declared = anyScope && call?.scope ? { ...telemetry, scope_used: call.scope } : telemetry;
+  if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(declared)) {
     return { ctx: copyContext(call.ctx), caller: call.caller };
   }
   const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
@@ -1230,7 +1235,7 @@ export function requirePresence() {
     }
 
     try {
-      const ctx = await validateAgentToken(token, requestTelemetry(req), () => responseIsOver(res));
+      const { ctx } = await verifiedContext(req, res, token, requestTelemetry(req), true);
       if (responseIsOver(res)) return;
       if (!presenceVerified(ctx)) {
         return res.status(403).json({
