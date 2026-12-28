@@ -99,7 +99,11 @@ test('the Next.js example answers an agent by consent, then scope, and says when
     compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
   });
   const module = { exports: {} as any };
+  jest.resetModules(); // the example sets the SDK up itself
+  const setup = jest.spyOn(require('../src/index'), 'setStorage');
   new Function('require', 'exports', 'getOrders', outputText)(() => require('../src/index'), module.exports, async (owner: string) => [owner]);
+  expect(setup).toHaveBeenCalledTimes(1);
+  expect(require('../src/index').getConfig().app_id).toBeTruthy();
   const ask = async (authorization?: string) => {
     let said: any = 'the regular user path';
     const res = { status: (code: number) => ({ json: (body: any) => { said = [code, body.error]; } }), json: (body: any) => { said = body; } };

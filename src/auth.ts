@@ -1198,16 +1198,20 @@ function followVerifiedCall(
 /**
  * A verify call of a gate's own. Behind a consent gate that let the same token
  * through, the context keeps what that gate settled: the caller class and its
- * consent decision, which may be a scope group's from the Ledger. The call ends
+ * consent decision, which may be a scope group's from the Ledger. It asks for
+ * consent before the scope, as that gate did. The call ends
  * when the new answer refuses consent or names another owner, whose consent
  * nobody asked for.
  */
 async function verifyBehindGate(
   req: Request, res: Response, token: string, telemetry: VerifyTelemetry | undefined,
 ): Promise<AgentAdmitContextLike> {
-  const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
   const outer = verifiedCalls.get(req);
-  if (!outer || outer.res !== res || outer.token !== token || !callIsLive(res)) return ctx;
+  const behind = outer && outer.res === res && outer.token === token && callIsLive(res);
+  const ctx = await validateAgentToken(
+    token, behind ? { ...telemetry, consent_first: true } : telemetry, () => responseIsOver(res),
+  );
+  if (!behind) return ctx;
   if (outer.ctx.app_user_id !== ctx.app_user_id) throw new Error('Two verify answers for this call name different users');
   if (ctx.consent?.granted === false) {
     throw new VerifyRefusedError('consent_not_granted', {

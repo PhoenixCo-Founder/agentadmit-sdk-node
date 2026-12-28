@@ -258,18 +258,27 @@ describe('a scope gate behind the consent gate', () => {
       });
 
     it.each([
-      ['another owner', { user_id: 'u2' }, 401],
-      ['a refusal of its own', { consent: { granted: false, source: 'late' } }, 403],
+      ['another owner', { user_id: 'u2' }, [401, 'invalid_token']],
+      ['another owner without the scope', { user_id: 'u2', scopes: [] }, [401, 'invalid_token']],
+      ['a refusal of its own', { consent: { granted: false, source: 'late' } }, [403, 'consent_not_granted']],
+      ['a refusal without the scope', { consent: { granted: false, source: 'late' }, scopes: [] }, [403, 'consent_not_granted']],
     ])('ends the call for %s, before a scope answer', async (_what, changed, expected) => {
       const plain = global.fetch;
       global.fetch = (async (url: any, init: any) => {
-        verdict = JSON.parse(init.body).action_summary ? { ...changed, scopes: [] } : {};
+        verdict = JSON.parse(init.body).action_summary ? { scopes: [SCOPE], ...changed } : {};
         return plain(url, init);
       }) as any;
       group = { granted: true, source: 'group_setting' };
       seen = undefined;
-      expect(await call([callerConsent({ scopeGroup: 'money' }), pay], keep)).toBe(expected);
-      expect(verifies).toHaveLength(2);
+      let said: any;
+      const listen: RequestHandler = (_req, res, next) => {
+        const json = res.json.bind(res);
+        res.json = (body: any) => { said = body; return json(body); };
+        next();
+      };
+      expect([await call([listen, callerConsent({ scopeGroup: 'money' }), pay], keep), said.error]).toEqual(expected);
+      expect(said).not.toHaveProperty('granted_scopes');
+      expect(verifies.map((v) => v.consent_first)).toEqual([true, true]);
       expect(seen).toBeUndefined();
     });
 
@@ -285,6 +294,7 @@ describe('a scope gate behind the consent gate', () => {
     it('adds no class without a consent gate in front', async () => {
       expect(await call([pay], keep)).toBe(200);
       expect(seen).not.toHaveProperty('caller_class');
+      expect(verifies[0]).not.toHaveProperty('consent_first');
     });
   });
 
