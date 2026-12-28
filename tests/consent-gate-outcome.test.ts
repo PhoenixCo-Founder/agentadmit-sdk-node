@@ -238,6 +238,69 @@ describe('a scope gate behind the consent gate', () => {
       expect(seen).toMatchObject({ audit_row_id: 'row-2', action_confirmation: { action_session_id: 'asess_1' } });
     });
 
+  describe.each([['requireScope', requireScope], ['requireScopeIfAgent', requireScopeIfAgent]] as const)('%s with a call of its own', (_n, scopeGate) => {
+    const pay = scopeGate(SCOPE, { actionSummary: 'Pay Alex $50' });
+    const facts = { presence: { verified: true }, action_confirmation: { action_session_id: 'asess_1', consumed: true } };
+    let seen: any;
+    const keep: RequestHandler = (req, res) => { seen = (req as any).agentAdmit; res.json({}); };
+
+    it.each([['last', []], ['before a presence gate', [requirePresence()]]])(
+      '%s keeps the class and the group decision of the consent gate', async (_where, further) => {
+        verdict = facts;
+        group = { granted: true, source: 'group_setting' };
+        expect(await call([callerConsent({ scopeGroup: 'money' }), pay, ...further], keep)).toBe(200);
+        expect(verifies).toHaveLength(2);
+        expect(checks).toHaveLength(1);
+        expect(seen).toMatchObject({
+          auth_type: 'agent', caller_class: 'external_agent', consent: { granted: true, source: 'group_setting' },
+          audit_row_id: 'row-2', action_confirmation: { action_session_id: 'asess_1' },
+        });
+      });
+
+    it.each([
+      ['another owner', { user_id: 'u2' }, { granted: true, source: 'setting' }],
+      ['a refusal of its own', { consent: { granted: false, source: 'late' } }, { granted: false, source: 'late' }],
+    ])('takes nothing over for %s', async (_what, changed, expected) => {
+      const plain = global.fetch;
+      global.fetch = (async (url: any, init: any) => {
+        verdict = JSON.parse(init.body).action_summary ? changed : {};
+        return plain(url, init);
+      }) as any;
+      group = { granted: true, source: 'group_setting' };
+      expect(await call([callerConsent({ scopeGroup: 'money' }), pay], keep)).toBe(200);
+      expect(seen.caller_class).toBeUndefined();
+      expect(seen.consent).toMatchObject(expected);
+    });
+
+    it('takes nothing over for another token of the same owner', async () => {
+      group = { granted: true, source: 'group_setting' };
+      const swap: RequestHandler = (req, _res, next) => { req.headers.authorization = 'Bearer ag_at_y'; next(); };
+      expect(await call([callerConsent({ scopeGroup: 'money' }), swap, pay], keep)).toBe(200);
+      expect(verifies.map((v) => v.token)).toEqual(['ag_at_x', 'ag_at_y']);
+      expect(seen.caller_class).toBeUndefined();
+      expect(seen.consent).toMatchObject({ source: 'setting' });
+    });
+
+    it('adds no class without a consent gate in front', async () => {
+      expect(await call([pay], keep)).toBe(200);
+      expect(seen).not.toHaveProperty('caller_class');
+    });
+  });
+
+  it.each([['resolveAuth', () => resolveAuth()], ['requirePresence', () => requirePresence()]])(
+    '%s behind a consent gate keeps the class and the group decision', async (_name, make) => {
+      let seen: any;
+      verdict = { presence: { verified: true } };
+      group = { granted: true, source: 'group_setting' };
+      const digest = { 'X-AgentAdmit-Action-Attestation': 'asess_1' };
+      const change: RequestHandler = (req, _res, next) => { delete req.headers['x-agentadmit-action-attestation']; next(); };
+      expect(await call([callerConsent({ scopeGroup: 'money' }), change, make()], (req, res) => {
+        seen = (req as any).agentAdmit; res.json({});
+      }, undefined, false, digest)).toBe(200);
+      expect(verifies).toHaveLength(2);
+      expect(seen).toMatchObject({ caller_class: 'external_agent', consent: { source: 'group_setting' }, audit_row_id: 'row-2' });
+    });
+
   it('an agent-only scope gate behind the consent gate refuses a caller without a token', async () => {
     for (const authorization of ['', 'Bearer session']) {
       expect(await call([callerConsent({ requiredScope: SCOPE }), requireScope(SCOPE)], undefined, authorization)).toBe(401);

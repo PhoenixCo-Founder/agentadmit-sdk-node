@@ -17,6 +17,7 @@
 - **Automatic outcome reports: a response status of 500 to 599 is reported as `unknown`** (before: `failed`); 400 to 499 stays `failed`. A server error does not say whether the change was stored. Rows written from this version on differ from earlier ones.
 - **`callerConsent` with a `scopeGroup` asks the Consent Ledger for that group** after a verify answer that permits external agents as a whole (one more hosted call, counted like any consent check). Before, a group the user had switched off could be served.
 - A scope or presence gate behind `callerConsent` on the same route uses its verify answer when it would ask the same; before, the call was verified and counted twice.
+- A gate behind `callerConsent` that verifies for itself keeps the `caller_class` and the consent decision of `callerConsent` on `req.agentAdmit`; before, it replaced them.
 - A call that two gates share has one outcome report.
 - Verify calls, consent checks and outcome reports follow no redirect. A configured API address has to be the final one.
 - `reportOutcome` rejects when a success answer does not name the stored row and repeat the outcome; the report may have been stored.

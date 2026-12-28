@@ -1195,6 +1195,23 @@ function followVerifiedCall(
   });
 }
 
+/**
+ * A verify call of a gate's own. Behind a consent gate that let the same owner
+ * and token through, the context keeps what that gate settled: the caller class
+ * and its consent decision, which may be a scope group's from the Ledger. An
+ * explicit refusal in the new answer stands.
+ */
+async function verifyBehindGate(
+  req: Request, res: Response, token: string, telemetry: VerifyTelemetry | undefined,
+): Promise<AgentAdmitContextLike> {
+  const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
+  const outer = verifiedCalls.get(req);
+  if (!outer || outer.res !== res || outer.token !== token || !callIsLive(res)) return ctx;
+  if (!ctx.app_user_id || outer.ctx.app_user_id !== ctx.app_user_id || ctx.consent?.granted === false) return ctx;
+  const settled = { caller_class: 'external_agent', consent: structuredClone(outer.ctx.consent) };
+  return { ...ctx, ...settled };
+}
+
 /** The consent gate's answer when it declared exactly this call, else a new verify. */
 async function verifiedContext(
   req: Request,
@@ -1206,7 +1223,7 @@ async function verifiedContext(
   if (call && callIsLive(call.res) && call.token === token && call.telemetry === telemetryKey(telemetry)) {
     return { ctx: copyContext(call.ctx), caller: call.caller };
   }
-  const ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
+  const ctx = await verifyBehindGate(req, res, token, telemetry);
   return { ctx, caller: loggedCaller(ctx) };
 }
 
@@ -1217,7 +1234,7 @@ async function latestContext(req: Request, res: Response, token: string): Promis
   if (call && callIsLive(call.res) && call.token === token && call.request === requestKey(telemetry)) {
     return copyContext(call.ctx);
   }
-  return validateAgentToken(token, telemetry, () => responseIsOver(res));
+  return verifyBehindGate(req, res, token, telemetry);
 }
 
 const reportedRows = new WeakMap<Response, Set<string>>();
@@ -1401,7 +1418,7 @@ export function resolveAuth() {
 
     if (token.startsWith(config.token_prefix_access)) {
       try {
-        const ctx = await validateAgentToken(token, requestTelemetry(req), () => responseIsOver(res));
+        const ctx = await verifyBehindGate(req, res, token, requestTelemetry(req));
         if (responseIsOver(res)) return;
         (req as any).agentAdmit = { auth_type: 'agent', ...ctx };
         return next();

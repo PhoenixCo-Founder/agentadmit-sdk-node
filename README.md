@@ -131,7 +131,7 @@ Nothing else in the SDK's API changed. If you cannot upgrade right away, write y
 import { validateAgentToken, checkConsent, getConfig, VerifyRefusedError } from '@agentadmit/sdk';
 
 export default async function handler(req, res) {
-  const token = req.headers.authorization?.replace('Bearer ', '');
+  const token = req.headers.authorization?.match(/^bearer\s+(.*)$/i)?.[1].trim();
 
   if (token?.startsWith(getConfig().token_prefix_access)) {
     let owner: string | undefined;
@@ -143,9 +143,10 @@ export default async function handler(req, res) {
       owner = ctx.app_user_id;
       if (!owner) throw new Error('verify named no user');
       // The data owner's consent for external agents. Without a clear verdict,
-      // ask the Consent Ledger; an error there ends the request.
+      // ask the Consent Ledger; when it cannot answer, the agent may try again.
       const consent = ctx.consent
-        ?? await checkConsent({ appUserId: owner, callerClass: 'external_agent' });
+        ?? await checkConsent({ appUserId: owner, callerClass: 'external_agent' }).catch(() => null);
+      if (!consent) return res.status(503).json({ error: 'consent_unavailable' });
       if (consent.granted !== true) {
         return res.status(403).json({ error: 'consent_not_granted' });
       }
@@ -165,6 +166,8 @@ export default async function handler(req, res) {
   // ... your existing auth
 }
 ```
+
+This example does not carry a confirmation: a call whose scope is confirm-each-time stays refused. Use the Express middleware for such a route, or send the fields named in [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation) yourself.
 
 ## MCP Server Integration
 
@@ -202,7 +205,7 @@ async function handleToolCall(name, args) {
 }
 ```
 
-This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest`, `action_summary` and, on the retry, the agent's `action_attestation_id` (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest` and `action_summary`, give the agent the `confirmation` block of the refusal (`err.payload` of the `VerifyRefusedError`) without running the tool, and send its `action_session_id` back as `action_attestation_id` on the retry (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 For **HTTP transport** (Express-based MCP servers), use the full SDK middleware. The agent sends the token via `Authorization: Bearer` header, same as any HTTP API.
 

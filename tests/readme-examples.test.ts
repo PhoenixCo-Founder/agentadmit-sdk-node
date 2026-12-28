@@ -15,6 +15,8 @@ const cwd = process.cwd();
 let verifies: any[];
 let outcomes: any[];
 let granted: boolean;
+let inline: boolean; // the verify answer carries the consent verdict
+let ledger: number; // the status of the Consent Ledger
 
 beforeEach(() => {
   process.chdir(mkdtempSync(join(tmpdir(), 'aa-readme-')));
@@ -22,8 +24,11 @@ beforeEach(() => {
   verifies = [];
   outcomes = [];
   granted = true;
+  inline = true;
+  ledger = 200;
   global.fetch = (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
+    if (body.app_user_id) return new Response(JSON.stringify({ granted, source: 'user' }), { status: ledger });
     if (!body.token) {
       outcomes.push([body.outcome, body.status_class]);
       return new Response(JSON.stringify({ outcome_row_id: 'o1', outcome: body.outcome }), { status: 201 });
@@ -31,7 +36,7 @@ beforeEach(() => {
     verifies.push(body);
     return new Response(JSON.stringify({
       active: true, user_id: 'u1', connection_id: 'c1', scopes: ['read:orders', 'create:orders'],
-      consent: { caller_class: 'external_agent', granted, source: 'user' }, audit_row_id: `row-${verifies.length}`,
+      ...(inline ? { consent: { caller_class: 'external_agent', granted, source: 'user' } } : {}), audit_row_id: `row-${verifies.length}`,
     }));
   }) as any;
 });
@@ -84,6 +89,33 @@ test("a person goes by the app's own sign-in", async () => {
   expect((await call('GET', false))[0]).toBe(401);
   expect(await call('GET', false, { user_id: 'p1' })).toEqual([200, '{"orders":["p1"]}']);
   expect(verifies).toEqual([]);
+});
+
+test('the Next.js example answers an agent by consent, then scope, and says when the ledger is down', async () => {
+  const { transpileModule, ModuleKind, ScriptTarget } = require('typescript');
+  const { outputText } = transpileModule(block('Next.js API Routes', 'typescript'), {
+    compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
+  });
+  const module = { exports: {} as any };
+  new Function('require', 'exports', 'getOrders', outputText)(() => require('../src/index'), module.exports, async (owner: string) => [owner]);
+  require('../src/index').loadConfig('agentadmit.yaml');
+  require('../src/index').setStorage(new (require('../src/index').MemoryStorage)());
+  const ask = async (authorization?: string) => {
+    let said: any = 'the regular user path';
+    const res = { status: (code: number) => ({ json: (body: any) => { said = [code, body.error]; } }), json: (body: any) => { said = body; } };
+    await module.exports.default({ method: 'GET', headers: { authorization } }, res);
+    return said;
+  };
+  for (const scheme of ['Bearer ', 'bearer ', 'Bearer  ']) expect(await ask(`${scheme}ag_at_x`)).toEqual({ orders: ['u1'] });
+  expect(verifies[0]).toMatchObject({ scope_used: 'read:orders', consent_first: true });
+  for (const other of [undefined, 'Bearer session']) expect(await ask(other)).toBe('the regular user path');
+  inline = false;
+  expect(await ask('Bearer ag_at_x')).toEqual({ orders: ['u1'] });
+  ledger = 503;
+  expect(await ask('Bearer ag_at_x')).toEqual([503, 'consent_unavailable']);
+  ledger = 200;
+  granted = false;
+  for (inline of [false, true]) expect(await ask('Bearer ag_at_x')).toEqual([403, 'consent_not_granted']);
 });
 
 test('the MCP example declares the scope, asks for consent first and runs only a permitted call', async () => {
