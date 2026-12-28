@@ -15,11 +15,13 @@ npm install @agentadmit/sdk
 
 Requires Node.js 22 or newer. If you use the MongoDB storage backend (the default in `agentadmit.yaml`), install the MongoDB driver yourself as well: `npm install mongodb@^7.10.0` (see Storage below).
 
-Create an `agentadmit.yaml` file to define your scopes (see Configuration below), then add to your Express app:
+Create an `agentadmit.yaml` file with your keys and scopes (see [Configuration](#configuration) below), then add to your Express app:
 
 ```javascript
 const express = require('express');
-const { loadConfig, createStorage, createAgentAdmitRouter, setStorage, requireScopeIfAgent } = require('@agentadmit/sdk');
+const {
+  loadConfig, createStorage, setStorage, createAgentAdmitRouter, callerConsent,
+} = require('@agentadmit/sdk');
 
 const app = express();
 app.use(express.json());
@@ -32,18 +34,70 @@ setStorage(storage);
 // Create and mount AgentAdmit routes
 const { wellknownRouter, agentadmitRouter } = createAgentAdmitRouter({
   storage,
-  getCurrentUser: async (req) => { /* your auth logic */ },
+  getCurrentUser: async (req) => getUserFromSession(req), // your session logic
 });
 app.use(wellknownRouter);
 app.use('/agentadmit', agentadmitRouter);
 
-// Protect your routes with scope enforcement
-app.get('/api/orders', requireScopeIfAgent('read:orders'), (req, res) => {
-  const user = req.agentAdmit?.user;
-  // Your existing logic - unchanged
-  res.json({ orders: getOrdersForUser(user.user_id) });
+// Whose records: the user in the agent's token, or your own signed-in user.
+async function ownerId(req) {
+  if (req.agentAdmit.auth_type === 'agent') return req.agentAdmit.app_user_id;
+  const user = await getUserFromSession(req); // null if not signed in
+  return user ? user.user_id : null;
+}
+
+// Agents: the data owner's consent for external agents, then the scope.
+// People: passed through, so your own sign-in check decides.
+app.get('/api/orders', callerConsent({ requiredScope: 'read:orders' }), async (req, res, next) => {
+  try {
+    const owner = await ownerId(req);
+    if (!owner) return res.status(401).json({ error: 'not_signed_in' });
+    res.json({ orders: await getOrdersFor(owner) });
+  } catch (err) { next(err); }
 });
+
+// A route that changes something: also report how an agent's call ended.
+app.post(
+  '/api/orders',
+  callerConsent({ requiredScope: 'create:orders', reportOutcome: true }),
+  async (req, res, next) => {
+    try {
+      const owner = await ownerId(req);
+      if (!owner) return res.status(401).json({ error: 'not_signed_in' });
+      res.status(201).json(await createOrderFor(owner, req.body));
+    } catch (err) { next(err); }
+  },
+);
 ```
+
+`callerConsent` is the gate for a route an agent may call. `requireScope` and `requireScopeIfAgent` check the scope only: they do not read whether the data owner allows external agents, so do not use one of them alone on a route that serves a user's data. The gate does not sign people in; your handler does. `reportOutcome` on the gate is new in 2.2.0 (see [Outcome Reporting](#outcome-reporting)), and so is `app_user_id` on `req.agentAdmit`.
+
+## Configuration
+
+`loadConfig` reads `agentadmit.yaml`. The smallest file for a first run on your own machine:
+
+```yaml
+app_id: app_yourappid
+api_key: aa_test_yourkey
+storage:
+  backend: memory     # the default is mongodb, which needs its driver and a database
+scopes:
+  - name: read:orders
+    description: View your orders
+    category: Orders
+    role: user
+  - name: create:orders
+    description: Place orders for you
+    category: Orders
+    role: user
+```
+
+- **`app_id`** and **`api_key`** come from your AgentAdmit dashboard. The key starts with `aa_test_` or `aa_live_`; a key with another beginning stops the start. Keep the file with a live key out of version control.
+- **`storage`**: `mongodb` when you leave it out (see [Storage](#storage)). `memory` is for tests and local development.
+- **`scopes`**: the actions an agent can be granted in your app, with the names you registered for the app.
+- **`api_base_url`**: your app's own address, `http://localhost:3000` when left out.
+- The addresses of the hosted service have defaults; leave them out. If you do set `agentadmit_api_url` or `agentadmit_verify_url`, give the final `https://` address: since 2.2.0 the SDK follows no redirect on a verify call, a consent check or an outcome report.
+- `loadConfig()` without a path reads `agentadmit.yaml` in the working directory. When the file at the path is missing, the one named in the `AGENTADMIT_CONFIG` environment variable is read.
 
 ## Storage
 
@@ -137,7 +191,7 @@ Full MCP integration guide with complete before/after examples: `agentadmit.com/
 4. Agent exchanges the token for scoped API access
 5. User revokes anytime
 
-The token goes to the human, not the agent. No automated delivery = no prompt injection surface.
+The token is shown to the user, who gives it to the agent. It does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it.
 
 ## Important
 
@@ -290,8 +344,8 @@ Notes:
 
 ### Confirm each time: amount, currency and payee
 
-When a confirm-each-time call moves money, give the SDK the amount, its
-currency and the payee with `actionMoney`, next to `actionSummary`. The SDK
+Since 2.2.0. When a confirm-each-time call moves money, give the SDK the amount,
+its currency and the payee with `actionMoney`, next to `actionSummary`. The SDK
 sends them as `action_amount`, `action_currency` and `action_payee` on the
 verify call. The hosted page shows them in a block of their own above your
 summary, under the caption "Amount and payee as reported by {your app}.", and
@@ -322,11 +376,14 @@ app.post(
   exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
   `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
   The App Owner Guide ("Amount, currency and payee") has the full rules.
-- A value in another form is refused by the hosted service with HTTP 400
-  `invalid_fields`. `validateAgentToken` throws `ActionFieldsRejectedError`
+- A value in another form is refused by the hosted service with HTTP 400, `error`
+  `invalid_request` and an `invalid_fields` list. `validateAgentToken` throws `ActionFieldsRejectedError`
   (`invalidFields`, `description`), and `requireScope` answers the agent with
   HTTP 500 `server_error` naming the field: it is your app's value, not the
-  agent's token.
+  agent's token. When the values come from the agent's request, check them
+  in a middleware in front of the gate and answer your own 400 there: the gate
+  runs before your handler's validation, so a badly written amount would otherwise
+  end as that 500.
 - Return `undefined` for an action without money. Anything else that is not
   an object with an amount and a currency fails the call with
   `ActionMoneyOptionError` (HTTP 500 from `requireScope`), and the call is not
@@ -480,8 +537,8 @@ The AgentAdmit Node.js SDK runs server-side and does not interact with app store
 - Manages connection lifecycle (create, revoke, audit) using your configured storage backend
 
 ### What the SDK does NOT do
-- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text (trimmed and cut to 200 characters) and the `actionMoney` amount, currency and payee (sent unchanged), both of which can name a person
-- Does not perform passive background telemetry or analytics - network calls occur only during active token validation
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body) and the values your app chooses to give it: the `actionSummary` text (trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in; many emoji count as two) and the `actionMoney` amount, currency and payee (sent unchanged), both of which can name a person
+- Does not perform passive background telemetry or analytics - network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
 - Does not maintain its own persistent storage - local state (connections, audit log) lives in the storage backend you configure
 
 ### What the AgentAdmit hosted service records
@@ -515,7 +572,32 @@ app.get('/api/workouts', requireScope('read:workouts'), async (req, res) => {
 });
 ```
 
-The `callerConsent()` middleware does all of this for you: it evaluates the consent verdict **before** the scope check (a caller whose class the owner denied learns nothing about scope state or step-up) and resolves an absent verdict through the Consent Ledger, fail-closed.
+The `callerConsent()` middleware does all of this for you, so a route needs no check of its own:
+
+```typescript
+app.get('/api/records/:ownerId',
+  callerConsent({
+    // from your own credential structure, never a value the caller can set
+    classifyNonAgent: (req) =>
+      req.headers['x-internal-ai'] === INTERNAL_AI_SECRET ? 'in_app_ai' : 'human_session',
+    resolveDataOwnerId: (req) => req.params.ownerId, // for in-app AI
+    requiredScope: 'read:records',
+  }),
+  handler, // req.agentAdmit.caller_class: external_agent | in_app_ai | human_session
+);
+```
+
+For an agent the data owner is the user in its token (`req.agentAdmit.app_user_id`), not the id in the address: check in your handler that the two agree.
+
+What the gate does with an agent's call:
+
+- **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
+- **One verify call.** Since 2.2.0, `requireScope`, `requireScopeIfAgent` or `requirePresence` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or when it sends a summary, a body digest or money. Each successful verify counts toward the daily limit on calls the user set.
+- **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scopeGroup` set, since 2.2.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
+- **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
+- **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 2.2.0 logged once as an error, without the value.
+- **Errors in your own callbacks.** When `classifyNonAgent` or `resolveDataOwnerId` throws or rejects, the error goes to `next(err)` and the route does not run.
+- **A response that is over.** Since 2.2.0 the gate stops when the response has already ended or the client has left while it was waiting.
 
 **Human sessions and in-app AI** never hold AgentAdmit tokens, so ask directly:
 
@@ -713,21 +795,55 @@ Do not branch authorization on either field. They are records for people reviewi
 
 ## Outcome Reporting
 
-Successful verify responses can include `audit_row_id`. Use it to append what your app reported happened after the guarded handler ran:
+Report the calls that change something: a payment, a write, a delete. A read needs no report. The report says what your app says happened; it is not proof that the action happened.
+
+- `executed`: the change is stored.
+- `failed`: the change did not happen.
+- `unknown`: your app cannot tell, for example because a service you called did not answer in time.
+
+**Let the SDK report.** Off unless you ask for it, per route:
+
+```typescript
+app.post('/api/orders', callerConsent({ requiredScope: 'create:orders', reportOutcome: true }), handler);
+```
+
+The option is on `callerConsent` since 2.2.0, and on `requireScope` and `requireScopeIfAgent`. The report goes out after the response has finished and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 2.2.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 2.2.0 on differ). Nothing is reported for a person, for in-app AI, for a call a gate refused, or for a response that was cut off. A call that two gates share has one report. A failed report is logged with `console.error`.
+
+**Report by hand** with the audit row id of the verified call:
 
 ```typescript
 import { reportOutcome } from '@agentadmit/sdk';
 
-await reportOutcome(auditRowId, 'executed', '2xx');
+// A failed report must not change the answer your app gives.
+async function report(auditRowId, outcome, statusClass) {
+  if (!auditRowId) return;
+  try {
+    await reportOutcome(auditRowId, outcome, statusClass);
+  } catch (err) {
+    console.error('Outcome report failed:', err);
+  }
+}
+
+// In a handler behind a gate; the job ends after the response.
+const auditRowId = req.agentAdmit.audit_row_id;
+res.status(202).json({ status: 'accepted' });
+runJob(req.body).then(
+  () => report(auditRowId, 'executed', '2xx'),
+  () => report(auditRowId, 'unknown', null),
+);
 ```
 
-`outcome` is `executed`, `failed`, or `unknown`; `status_class` is optional and must be `1xx` through `5xx`. Automatic Express reporting is opt-in:
+`outcome` is `executed`, `failed` or `unknown`; the status class is optional, `1xx` through `5xx`. The request has no timeout of its own, so do not make a response wait for it.
 
-```typescript
-app.post('/api/payments', requireScope('write:payments', { reportOutcome: true }), handler);
-```
+Report by hand, and leave the option off, in these cases:
 
-With `reportOutcome: true`, Express reports after the response `finish` event when a successful verify returned `audit_row_id`. HTTP status `<400` maps to `executed`; status `>=400` maps to `failed`. The SDK does not guess `unknown`, does not report on aborted responses, and logs reporting failures without replacing your app response. A hosted `already_consumed` replay diagnostic is exposed as `consumed_receipt`; it is review data, not authorization to run the action again.
+- **Queued and slow work.** If the route only accepts the job, answer the agent "accepted" and keep the audit row id with the job. Report when the job ends. Never report `executed` for work that is only queued: the first report stands, and a different one for the same call is refused with 409.
+- **A route that can fail after its write is stored.** The option can only say `unknown` for a server error. Your app may know that the change is stored: then report `executed` yourself.
+- **A gate of your own.** If your code calls `validateAgentToken` itself, as in a Next.js route handler, report with the `audit_row_id` it returns.
+
+`reportOutcome` rejects when the report fails, so catch it as above: an uncaught one would turn a stored change into an error answer. Since 2.2.0 a report also fails when the hosted service answers with a success status but does not name the stored row: the report may have been stored then. Sending the same outcome and status class again is safe, because it returns the row that is already there. The SDK sends a report once and does not retry it.
+
+A hosted `already_consumed` replay diagnostic is exposed as `consumed_receipt`; it is review data, not authorization to run the action again.
 
 ## Security Alerts
 

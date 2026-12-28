@@ -1,0 +1,82 @@
+/** The Quick Start example and configuration file of the README, run as printed. */
+
+import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { request, Server } from 'http';
+import { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+const README = readFileSync(join(__dirname, '..', 'README.md'), 'utf-8');
+const block = (heading: string, language: string): string =>
+  README.split(`\n## ${heading}\n`)[1].split('\n## ')[0].split('```' + language + '\n')[1].split('```')[0];
+
+const realFetch = global.fetch;
+const cwd = process.cwd();
+let verifies: any[];
+let outcomes: any[];
+let granted: boolean;
+
+beforeEach(() => {
+  process.chdir(mkdtempSync(join(tmpdir(), 'aa-readme-')));
+  writeFileSync('agentadmit.yaml', block('Configuration', 'yaml'));
+  verifies = [];
+  outcomes = [];
+  granted = true;
+  global.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (!body.token) {
+      outcomes.push([body.outcome, body.status_class]);
+      return new Response(JSON.stringify({ outcome_row_id: 'o1', outcome: body.outcome }), { status: 201 });
+    }
+    verifies.push(body);
+    return new Response(JSON.stringify({
+      active: true, user_id: 'u1', connection_id: 'c1', scopes: granted ? ['read:orders', 'create:orders'] : [],
+      consent: { caller_class: 'external_agent', granted, source: 'user' }, audit_row_id: `row-${verifies.length}`,
+    }));
+  }) as any;
+});
+afterEach(() => { global.fetch = realFetch; process.chdir(cwd); });
+
+async function call(method: string, agent: boolean, signedIn: any = null): Promise<[number, string]> {
+  const load = (name: string) => (name === '@agentadmit/sdk' ? require('../src/index') : require(name));
+  const app = new Function(
+    'require', 'getUserFromSession', 'getOrdersFor', 'createOrderFor',
+    `${block('Quick Start', 'javascript')}\nreturn app;`,
+  )(load, async () => signedIn, async (owner: string) => [owner], async (owner: string, order: any) => ({ owner, order }));
+  const server: Server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = request({
+        port: (server.address() as AddressInfo).port, path: '/api/orders', method,
+        headers: { 'Content-Type': 'application/json', ...(agent ? { Authorization: 'Bearer ag_at_x' } : {}) },
+      }, (res) => {
+        let text = '';
+        res.on('data', (part) => { text += part; });
+        res.on('end', () => setImmediate(() => resolve([res.statusCode!, text])));
+      });
+      req.on('error', reject);
+      req.end(method === 'POST' ? '{"item":"x"}' : undefined);
+    });
+  } finally {
+    server.close();
+  }
+}
+
+test('an agent reads and writes as the user in its token, and only the write is reported', async () => {
+  expect(await call('GET', true)).toEqual([200, '{"orders":["u1"]}']);
+  expect(outcomes).toEqual([]);
+  expect(await call('POST', true)).toEqual([201, '{"owner":"u1","order":{"item":"x"}}']);
+  expect(verifies.map((v) => v.scope_used)).toEqual(['read:orders', 'create:orders']);
+  expect(outcomes).toEqual([['executed', '2xx']]);
+});
+
+test('an agent whose data owner switched external agents off is refused', async () => {
+  granted = false;
+  expect((await call('GET', true))[0]).toBe(403);
+});
+
+test("a person goes by the app's own sign-in", async () => {
+  expect((await call('GET', false))[0]).toBe(401);
+  expect(await call('GET', false, { user_id: 'p1' })).toEqual([200, '{"orders":["p1"]}']);
+  expect(verifies).toEqual([]);
+});

@@ -73,6 +73,7 @@ async function call(
   handler: RequestHandler = (_req, res) => { res.status(200).json({ ok: true }); },
   authorization: string | undefined = 'Bearer ag_at_x',
   abortAfterFirstByte = false,
+  headers: Record<string, string> = {},
 ): Promise<number> {
   const app = express();
   app.use(express.json());
@@ -83,7 +84,7 @@ async function call(
     return await new Promise<number>((resolve, reject) => {
       const req = httpRequest({
         port: (server.address() as AddressInfo).port, path: '/x', method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(authorization ? { Authorization: authorization } : {}) },
+        headers: { 'Content-Type': 'application/json', ...(authorization ? { Authorization: authorization } : {}), ...headers },
       }, (res) => {
         if (abortAfterFirstByte) { res.destroy(); resolve(res.statusCode!); return; }
         res.resume();
@@ -162,17 +163,18 @@ describe('callerConsent({ reportOutcome: true })', () => {
     const hosted = global.fetch;
     global.fetch = (async (url: any, init: any) => {
       const body = JSON.parse(init.body);
-      if (body.token) seen.push(['verify', body.scope_used]);
+      if (body.token) seen.push(['verify', body.scope_used, body.action_attestation_id]);
       else if (body.app_user_id) seen.push(['group', body.scope_group]);
       return hosted(url, init);
     }) as any;
     const gates = [callerConsent({ scopeGroup: 'money' }), requireScope(SCOPE)];
-    expect(await call(gates)).toBe(200);
-    expect(seen).toEqual([['verify', undefined], ['group', 'money'], ['verify', SCOPE]]);
+    const retry = () => call(gates, undefined, undefined, false, { 'X-AgentAdmit-Action-Attestation': 'asess_1' });
+    expect(await retry()).toBe(200);
+    expect(seen).toEqual([['verify', undefined, 'asess_1'], ['group', 'money'], ['verify', SCOPE, 'asess_1']]);
     seen.length = 0;
     group = { granted: false, source: 'setting' };
-    expect(await call(gates)).toBe(403);
-    expect(seen).toEqual([['verify', undefined], ['group', 'money']]);
+    expect(await retry()).toBe(403);
+    expect(seen).toEqual([['verify', undefined, 'asess_1'], ['group', 'money']]);
   });
 
   it('takes no redirect for a receipt', async () => {
