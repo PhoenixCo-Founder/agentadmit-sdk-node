@@ -1,13 +1,33 @@
 # Changelog
 
-## Unreleased (2.2.0)
+## 2.2.0 (2026-12)
 
 ### Added
 
 - `actionMoney` option on `requireScope` and `requireScopeIfAgent`: the amount, currency and payee of a confirm-each-time action, sent as `action_amount`, `action_currency` and `action_payee` on the verify call exactly as given. The hosted page shows them and the passkey signs them. A function that throws, or a value that is not an object, fails the call (`ActionMoneyOptionError`, HTTP 500) instead of sending it without the money.
-- `ActionFieldsRejectedError`: the hosted 400 `invalid_fields` answer for a value in the wrong form; `requireScope` answers it with HTTP 500 `server_error` (before: 401 `invalid_token`). Any other 400 keeps the earlier path.
+- `ActionFieldsRejectedError`: the hosted HTTP 400 answer (`error: invalid_request` with an `invalid_fields` list) for a value in the wrong form; `requireScope` answers it with HTTP 500 `server_error` (before: 401 `invalid_token`). Any other 400 keeps the earlier path.
 - `amount`, `currency` and `payee` on the typed `confirmation` and `declined` blocks, only when the hosted block has them as strings; an action without money gets the same block as before.
 - `ActionMoney` type export.
+- `callerConsent({ reportOutcome: true })`: the consent gate can report the outcome of a permitted agent call, per route, off by default.
+- `app_user_id` on `req.agentAdmit`: the data owner's id as the hosted service knows it, whatever your storage returns as `user`.
+- README: every example of a route that serves a user's data uses the consent gate, and there is a Configuration section.
+
+### Changed
+
+- **Automatic outcome reports: a response status of 500 to 599 is reported as `unknown`** (before: `failed`); 400 to 499 stays `failed`. A server error does not say whether the change was stored. Rows written from this version on differ from earlier ones.
+- **`callerConsent` with a `scopeGroup` asks the Consent Ledger for that group** after a verify answer that permits external agents as a whole (one more hosted call, counted like any consent check). Before, a group the user had switched off could be served.
+- A scope or presence gate behind `callerConsent` on the same route uses its verify answer when it would ask the same; before, the call was verified and counted twice.
+- A gate behind `callerConsent` that verifies for itself keeps the `caller_class` and the consent decision of `callerConsent` on `req.agentAdmit`; before, it replaced them. When its own verify answer refuses consent the call ends with 403 `consent_not_granted`, and when it names another user with 401; before, the call went on.
+- A call that two gates share has one outcome report.
+- Verify calls, consent checks and outcome reports follow no redirect. A configured API address has to be the final one.
+- `reportOutcome` rejects when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
+- A consent check answer without a true or false `granted` is refused with 503 `consent_unavailable`.
+- `classifyNonAgent` returning a value that is no caller class is still treated as a person, now with one error line that does not print the value. An error thrown by it or by `resolveDataOwnerId` goes to `next(err)`.
+- The action summary is cut at 200 UTF-16 code units and never splits a UTF-16 surrogate pair.
+
+### Fixed
+
+- `Authorization: bearer ag_at_...` with a lower-case scheme was treated as a request without an agent.
 
 ## 2.1.0 (2026-12-15)
 

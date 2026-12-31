@@ -42,6 +42,7 @@ async function callConsentEndpoint(path: string, body: Record<string, any>): Pro
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    redirect: 'manual', // a followed redirect's page is no verdict
     signal: AbortSignal.timeout(10_000),
   });
   if (!resp.ok) {
@@ -71,5 +72,11 @@ export async function checkConsent(options: CheckConsentOptions): Promise<Consen
     caller_class: options.callerClass,
   };
   if (options.scopeGroup !== undefined) body.scope_group = options.scopeGroup;
-  return callConsentEndpoint('/api/v1/consent/check', body) as Promise<ConsentVerdict>;
+  const verdict = await callConsentEndpoint('/api/v1/consent/check', body);
+  // Only a stated true or false is a verdict (2.2.0); anything else is no
+  // answer, and the caller of this function fails closed on the error.
+  if (typeof verdict?.granted !== 'boolean') {
+    throw new Error('The Consent Ledger answered without a verdict');
+  }
+  return verdict as ConsentVerdict;
 }

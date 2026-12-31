@@ -40,8 +40,16 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { getConfig } from './config';
 import { VerifyRefusedError } from './errors';
-import { requestTelemetry, validateAgentToken } from './auth';
-import { checkConsent, CallerClass } from './consent';
+import {
+  attachOutcomeReporter,
+  getBearerToken,
+  rememberVerifiedCall,
+  requestTelemetry,
+  responseIsOver,
+  validateAgentToken,
+  VerifyTelemetry,
+} from './auth';
+import { CALLER_CLASSES, checkConsent, CallerClass } from './consent';
 
 /** The two token-less classes an app distinguishes from its own credentials. */
 export type NonAgentClass = 'human_session' | 'in_app_ai';
@@ -66,7 +74,14 @@ export interface CallerConsentOptions {
   /** For the external_agent path, require this scope (403 if not granted). */
   requiredScope?: string;
 
-  /** Optional finer-than-class consent group for the ledger check. */
+  /**
+   * Optional finer-than-class consent group. A permitted agent call then also
+   * asks the Consent Ledger for this group (one more hosted call, counted like
+   * any consent check). On a confirm-each-time route, give the group to this
+   * gate and the scope to a scope gate behind it: the group is asked for after
+   * the verify call, which names the owner, so with both here a confirmation
+   * can be asked for, or spent, on a call the group refuses.
+   */
   scopeGroup?: string;
 
   /**
@@ -75,6 +90,14 @@ export interface CallerConsentOptions {
    * model, and this middleware defers to it unless you opt in.
    */
   gateHuman?: boolean;
+
+  /**
+   * Report the response status of a permitted external agent call to AgentAdmit
+   * after the response has finished (2.2.0). Off by default; meant for routes
+   * that change something. Nothing is reported for a person, for in-app AI,
+   * for a call this gate refuses, or for a response that did not finish.
+   */
+  reportOutcome?: boolean;
 }
 
 /** Context the middleware attaches to `req.agentAdmit`. */
@@ -82,11 +105,6 @@ export interface CallerConsentContext {
   auth_type: 'agent' | 'in_app_ai' | 'user';
   caller_class: CallerClass;
   [key: string]: unknown;
-}
-
-function getBearerToken(req: Request): string | null {
-  const auth = req.headers.authorization || '';
-  return auth.startsWith('Bearer ') ? auth.slice(7) : null;
 }
 
 /**
@@ -115,6 +133,24 @@ async function resolveOwner(
 }
 
 /**
+ * What the app's own callback threw, for `next`. Always a real error: `next`
+ * reads `undefined`, 'route' and 'router' as "go on".
+ */
+function callbackError(name: string, thrown: unknown): Error {
+  try {
+    if (thrown instanceof Error) return thrown;
+  } catch {
+    // A value that cannot even be looked at is wrapped like any other.
+  }
+  // Not enumerable, as on a native error: serializing it must not print the value.
+  return Object.defineProperty(new Error(`${name} failed`), 'cause', {
+    value: thrown,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
  * Express middleware enforcing caller-identity consent at a single endpoint.
  *
  * @example
@@ -129,26 +165,51 @@ async function resolveOwner(
  * );
  */
 export function callerConsent(options: CallerConsentOptions = {}): RequestHandler {
+  let unknownClassLogged = false;
   return async (req: Request, res: Response, next: NextFunction) => {
-    const callerClass = classifyCaller(req, options);
+    let callerClass: CallerClass;
+    try {
+      callerClass = classifyCaller(req, options);
+      // The option is synchronous by type; plain JavaScript may still pass an
+      // async one, and its answer counts, not the Promise.
+      if (typeof (callerClass as any)?.then === 'function') {
+        callerClass = await callerClass;
+        if (responseIsOver(res)) return;
+      }
+    } catch (err) {
+      if (responseIsOver(res)) return;
+      return next(callbackError('classifyNonAgent', err));
+    }
+    if (!CALLER_CLASSES.includes(callerClass) && !unknownClassLogged) {
+      unknownClassLogged = true;
+      // The value itself is not printed: it may come from a credential.
+      console.error(
+        `[AgentAdmit] classifyNonAgent returned a value (${typeof callerClass}) that is neither 'human_session' nor ` +
+        "'in_app_ai'; such callers are treated as human sessions.",
+      );
+    }
 
     // ── external_agent: hosted introspection carries the verdict + scopes ──
     if (callerClass === 'external_agent') {
       const token = getBearerToken(req) as string;
       let ctx;
+      let telemetry: VerifyTelemetry;
       try {
         // Declare the exact exercised scope in the same hosted round trip,
         // with consent_first guaranteeing that a denied caller class cannot
         // learn scope state before this middleware returns its consent 403.
-        const telemetry = requestTelemetry(req, options.requiredScope) ?? {};
+        telemetry = requestTelemetry(req, options.requiredScope) ?? {};
         telemetry.consent_first = true;
-        ctx = await validateAgentToken(token, telemetry);
+        ctx = await validateAgentToken(token, telemetry, () => responseIsOver(res));
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         if (err instanceof VerifyRefusedError) {
           return res.status(403).json(err.payload);
         }
         return res.status(401).json({ error: 'invalid_token', error_description: err.message });
       }
+
+      if (responseIsOver(res)) return;
 
       // Consent first (Patent FIG. 3: the class consent decision precedes
       // scope evaluation). Checking scope first leaked granted-scope state and
@@ -156,21 +217,23 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       // hosted service omits the verdict when its consent read fails (designed
       // degraded mode), so an absent or malformed verdict is resolved through
       // the Consent Ledger — never treated as a grant.
+      //
+      // The inline verdict is the class-wide one: a verify call has no scope
+      // group. An inline refusal stands; after an inline grant a gate with a
+      // scope group asks the Ledger for that group too, because the data owner
+      // may have switched it off.
       let consent = ctx.consent;
-      if (!consent || typeof consent.granted !== 'boolean') {
-        const config = getConfig();
-        const owner = (ctx.user as any)?.[config.user_lookup_field];
-        if (!owner || typeof owner !== 'string') {
-          return res.status(503).json({
-            error: 'consent_unavailable',
-            error_description: 'introspection carried no consent verdict and no resolvable data owner',
-          });
-        }
+      const stated = typeof consent?.granted === 'boolean';
+      if (!consent || !stated || (consent.granted && options.scopeGroup !== undefined)) {
         try {
-          consent = await checkConsent({ appUserId: owner, callerClass: 'external_agent', scopeGroup: options.scopeGroup });
+          consent = await checkConsent({
+            appUserId: ctx.app_user_id as string, callerClass: 'external_agent', scopeGroup: options.scopeGroup,
+          });
         } catch (err: any) {
+          if (responseIsOver(res)) return;
           return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
         }
+        if (responseIsOver(res)) return;
       }
       if (consent.granted !== true) {
         return res.status(403).json({
@@ -188,13 +251,23 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
         });
       }
 
-      (req as any).agentAdmit = { auth_type: 'agent', caller_class: 'external_agent', ...ctx, consent };
+      const permitted = { auth_type: 'agent', caller_class: 'external_agent', ...ctx, consent };
+      (req as any).agentAdmit = permitted;
+      rememberVerifiedCall(req, res, token, telemetry, permitted);
+      if (options.reportOutcome) attachOutcomeReporter(res, ctx.audit_row_id);
       return next();
     }
 
     // ── in_app_ai: your own AI code path, gated on the ledger ──────────────
     if (callerClass === 'in_app_ai') {
-      const owner = await resolveOwner(options, req, 'in_app_ai');
+      let owner;
+      try {
+        owner = await resolveOwner(options, req, 'in_app_ai');
+      } catch (err) {
+        if (responseIsOver(res)) return;
+        return next(callbackError('resolveDataOwnerId', err));
+      }
+      if (responseIsOver(res)) return;
       if (!owner) {
         return res.status(500).json({
           error: 'server_error',
@@ -205,9 +278,11 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       try {
         verdict = await checkConsent({ appUserId: owner, callerClass: 'in_app_ai', scopeGroup: options.scopeGroup });
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         // Fail closed: an unreachable or erroring ledger denies, never allows.
         return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
       }
+      if (responseIsOver(res)) return;
       if (!verdict.granted) {
         return res.status(403).json({ error: 'consent_not_granted', caller_class: 'in_app_ai', source: verdict.source });
       }
@@ -217,7 +292,14 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
 
     // ── human_session: your own permission model (Branch A) ────────────────
     if (options.gateHuman) {
-      const owner = await resolveOwner(options, req, 'human_session');
+      let owner;
+      try {
+        owner = await resolveOwner(options, req, 'human_session');
+      } catch (err) {
+        if (responseIsOver(res)) return;
+        return next(callbackError('resolveDataOwnerId', err));
+      }
+      if (responseIsOver(res)) return;
       if (!owner) {
         return res.status(500).json({
           error: 'server_error',
@@ -228,8 +310,10 @@ export function callerConsent(options: CallerConsentOptions = {}): RequestHandle
       try {
         verdict = await checkConsent({ appUserId: owner, callerClass: 'human_session', scopeGroup: options.scopeGroup });
       } catch (err: any) {
+        if (responseIsOver(res)) return;
         return res.status(503).json({ error: 'consent_unavailable', error_description: err.message });
       }
+      if (responseIsOver(res)) return;
       if (!verdict.granted) {
         return res.status(403).json({ error: 'consent_not_granted', caller_class: 'human_session', source: verdict.source });
       }

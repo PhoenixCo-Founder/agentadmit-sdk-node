@@ -310,6 +310,18 @@ describe('outcome reporting', () => {
     expect(JSON.parse((init as any).body)).toEqual({ outcome: 'executed', status_class: '2xx' });
   });
 
+  it.each(['', '<html>', '{"outcome_row_id":"o', 'null', '[]', '"x"', '{}', '{"error":"not stored"}',
+    '{"outcome_row_id":"o1"}', '{"outcome_row_id":"  ","outcome":"executed"}', '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}'])('takes %j for no receipt', async (body) => {
+    global.fetch = jest.fn().mockResolvedValue(new Response(body, { status: 201 })) as any;
+    await expect(reportOutcome('row-1', 'executed', '2xx')).rejects.toThrow(/HTTP 201 .*may have been stored/);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the status of a refusal without a readable body', async () => {
+    global.fetch = jest.fn().mockResolvedValue(new Response('<html>', { status: 409 })) as any;
+    await expect(reportOutcome('row-1', 'executed', '2xx')).rejects.toThrow('Outcome report failed with HTTP 409');
+  });
+
   it('opt-in Express hook reports after finish and ignores aborted close', async () => {
     const calls: any[] = [];
     global.fetch = jest.fn().mockImplementation((_url, init) => {
