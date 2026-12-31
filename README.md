@@ -302,8 +302,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary they saw. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -661,7 +661,7 @@ Consent is orthogonal to revocation: a denied verdict means your app returns its
 
 ## Presence Verification (Human Presence)
 
-Connections authorized on the AgentAdmit hosted consent page can require a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
+Connections authorized on the AgentAdmit hosted consent page run a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. This step is on by default; the app owner can turn it off, and that change is on the record. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
 
 ```typescript
 import { callerConsent, requirePresence, requireScope, presenceVerified } from '@agentadmit/sdk';
@@ -673,12 +673,12 @@ app.post('/api/transfers', callerConsent({ requiredScope: 'write:transfers' }), 
 app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), requireScope('read:workouts'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   if (!presenceVerified(ctx)) {
-    // connection was minted without a human presence ceremony
+    // connection was minted without a presence ceremony
   }
 });
 ```
 
-To require presence at authorization time, create the consent session with `"presence": "required"`; token generation fails closed until a human completes the ceremony. `requirePresence()` is strict: connections from servers or sessions that never ran a ceremony report `verified: false` and are rejected.
+While your app's "Passkey step at grant" setting is Required (the default), every consent session asks for the ceremony, whatever you send. If you set it to "Chosen per consent session", create the session with `"presence": "required"` where you want it. Token generation then fails closed until a user-verified passkey ceremony is completed. `requirePresence()` is strict: connections from servers or sessions that never ran a ceremony report `verified: false` and are rejected.
 
 ### Presence gate for embedded token minting
 
@@ -900,6 +900,8 @@ Monitor suspicious agent activity. Six alert types:
 - `volume_spike`, `failed_scope_attempts`, `burst_pattern`,
 - `stale_reactivation`, `new_scope_usage`, `revoked_connection_attempt`
 
+The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
+
 ### Configure Alert Thresholds
 
 ```typescript
@@ -909,11 +911,14 @@ await configureAlerts({
   app_id: 'app_abc123',
   alert_type: 'volume_spike',
   enabled: true,
-  threshold_value: 100,
-  threshold_window_minutes: 5,
+  threshold_value: 3,
+  threshold_window_minutes: 60,
   kill_switch_enabled: true,
+  kill_switch_threshold_value: 10,
 });
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 

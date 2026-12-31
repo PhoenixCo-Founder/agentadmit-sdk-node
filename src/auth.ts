@@ -517,7 +517,7 @@ export interface ScopeOptions {
    * A string, or a function of the request (return undefined to omit).
    * Shown as the headline of the hosted confirmation page and committed
    * into the passkey signature. AgentAdmit does not verify it against the
-   * request; it proves what the human was shown.
+   * request; the signature commits to the text.
    */
   actionSummary?: string | ((req: Request) => string | undefined);
   /**
