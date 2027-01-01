@@ -352,11 +352,12 @@ Notes:
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
   page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different route, method,
-  summary or, when a request digest was sent, body is refused again with
-  `attestation_status: "action_mismatch"`. Without a digest the body is
-  not part of what was confirmed. The SDK
-  sends the digest when the request has a parsed body (`req.body`).
+- A confirmation covers exactly one call. A retry whose route, method, summary
+  or body digest differs, as sent, is refused again with
+  `attestation_status: "action_mismatch"`. A call that sent no digest is
+  confirmed without its body. The middleware sends
+  the digest of a parsed body (`req.body`); a gate of your own passes it on both
+  calls (`requestTelemetry(req)`).
 - `validateAgentToken` throws `ConfirmationRequiredError` (a `VerifyRefusedError`)
   with the typed `confirmation` block when you build your own middleware.
 - Confirmation only applies when the call declares the exercised scope, which
