@@ -355,16 +355,16 @@ Notes:
 - A confirmation covers exactly one call. A retry whose route, method, summary
   or body digest differs, as sent, is refused again with
   `attestation_status: "action_mismatch"`.
-- The body is covered only when the call sent a digest of it. The middleware sends
-  one when `req.body` is a Buffer, or an object or array that can be written as
-  JSON (what `express.json()` leaves). It sends none when `req.body` is a string
-  (`express.text()`) or was not parsed: the confirmation then covers the call
-  without its body. The digest covers `req.body` only. Where the body has to be
-  covered, accept only the content type your parser reads (Express 4 leaves any
-  other body as `{}`) and refuse a request whose `requestDigest(req)` is
-  undefined, both before the scope gate. A gate of your own passes scope, summary and digest to
-  `validateAgentToken` on both calls:
-  `requestTelemetry(req, scope, { actionSummary })`.
+- The body is covered only when the call sent a digest of it. The middleware
+  sends one when `req.body` is a Buffer, or an object or array that can be
+  written as JSON (what `express.json()` leaves). It sends none when `req.body`
+  is a string (`express.text()`) or undefined: the confirmation then covers the
+  call without its body. The digest covers `req.body` only. Where the body has
+  to be covered, accept only the content type your parser reads (Express 4
+  leaves any other body as `{}`, and the digest is then that of `{}`) and refuse
+  a request whose `requestDigest(req)` is undefined, both before the scope gate.
+  A gate of your own passes scope, summary and digest to `validateAgentToken` on
+  both calls: `requestTelemetry(req, scope, { actionSummary })`.
 - `validateAgentToken` throws `ConfirmationRequiredError` (a `VerifyRefusedError`)
   with the typed `confirmation` block when you build your own middleware.
 - Confirmation only applies when the call declares the exercised scope, which
