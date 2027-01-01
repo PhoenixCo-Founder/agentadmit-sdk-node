@@ -302,8 +302,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary as sent. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -350,10 +350,21 @@ The 403 body an agent receives on the first call:
 Notes:
 
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
-  page and commits to the text shown; it does not verify the description
+  page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different body, route,
-  method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- A confirmation covers exactly one call. A retry whose route, method, summary
+  or body digest differs, as sent, is refused again with
+  `attestation_status: "action_mismatch"`.
+- The body is covered only when the call sent a digest of it. The middleware
+  sends one when `req.body` is a Buffer, or an object or array that can be
+  written as JSON (what `express.json()` leaves). It sends none when `req.body`
+  is a string (`express.text()`) or undefined: the confirmation then covers the
+  call without its body. The digest covers `req.body` only. Where the body has
+  to be covered, accept only the content type your parser reads (Express 4
+  leaves any other body as `{}`, and the digest is then that of `{}`) and refuse
+  a request whose `requestDigest(req)` is undefined, both before the scope gate.
+  A gate of your own passes scope, summary and digest to `validateAgentToken` on
+  both calls: `requestTelemetry(req, scope, { actionSummary })`.
 - `validateAgentToken` throws `ConfirmationRequiredError` (a `VerifyRefusedError`)
   with the typed `confirmation` block when you build your own middleware.
 - Confirmation only applies when the call declares the exercised scope, which
@@ -661,7 +672,7 @@ Consent is orthogonal to revocation: a denied verdict means your app returns its
 
 ## Presence Verification (Human Presence)
 
-Connections authorized on the AgentAdmit hosted consent page can require a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
+Connections authorized on the AgentAdmit hosted consent page run a WebAuthn ceremony (Touch ID, Windows Hello, a security key) before the token is generated. This step is on by default; the app owner can turn it off, and that change is on the record. The verify response reports the fact on every introspection as `presence`, and it rides into your middleware context as `req.agentAdmit.presence`:
 
 ```typescript
 import { callerConsent, requirePresence, requireScope, presenceVerified } from '@agentadmit/sdk';
@@ -673,12 +684,12 @@ app.post('/api/transfers', callerConsent({ requiredScope: 'write:transfers' }), 
 app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), requireScope('read:workouts'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   if (!presenceVerified(ctx)) {
-    // connection was minted without a human presence ceremony
+    // no verified presence ceremony is on record for this connection
   }
 });
 ```
 
-To require presence at authorization time, create the consent session with `"presence": "required"`; token generation fails closed until a human completes the ceremony. `requirePresence()` is strict: connections from servers or sessions that never ran a ceremony report `verified: false` and are rejected.
+While your app's "Passkey step at grant" setting is Required (the default), every consent session asks for the ceremony, whatever you send. If you set it to "Chosen per consent session", create the session with `"presence": "required"` where you want it. Token generation then fails closed until a user-verified passkey ceremony is completed. `requirePresence()` is strict: a connection is rejected unless the verify response reports `verified: true`.
 
 ### Presence gate for embedded token minting
 
@@ -900,6 +911,8 @@ Monitor suspicious agent activity. Six alert types:
 - `volume_spike`, `failed_scope_attempts`, `burst_pattern`,
 - `stale_reactivation`, `new_scope_usage`, `revoked_connection_attempt`
 
+The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
+
 ### Configure Alert Thresholds
 
 ```typescript
@@ -909,11 +922,14 @@ await configureAlerts({
   app_id: 'app_abc123',
   alert_type: 'volume_spike',
   enabled: true,
-  threshold_value: 100,
-  threshold_window_minutes: 5,
+  threshold_value: 3,
+  threshold_window_minutes: 60,
   kill_switch_enabled: true,
+  kill_switch_threshold_value: 10,
 });
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app, like this example, take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 

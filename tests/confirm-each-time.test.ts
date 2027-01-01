@@ -287,6 +287,20 @@ describe('retry telemetry', () => {
     expect(a).not.toBe(c);
   });
 
+  it('sends a digest for a Buffer, an object or an array, and none for a string or undefined (README)', () => {
+    const digest = (body: unknown) => requestTelemetry(fakeReq({ body }), 'write:payments')?.request_digest;
+    const sha = /^sha256:[0-9a-f]{64}$/;
+    expect(digest(Buffer.from('one text'))).toMatch(sha);
+    expect(digest(Buffer.from('one text'))).not.toBe(digest(Buffer.from('another text')));
+    expect(digest({ trainer: 'alex' })).toMatch(sha);
+    expect(digest(['alex'])).toMatch(sha);
+    expect(digest('one text')).toBeUndefined();
+    expect(digest(undefined)).toBeUndefined();
+    // Express 4 leaves a body no parser took as {}: a digest, but not of what was sent.
+    expect(digest({})).toBe(requestDigest(fakeReq({ body: {} })));
+    expect(digest({})).toMatch(sha);
+  });
+
   it('a summary callback that throws never blocks the call', () => {
     const telemetry = requestTelemetry(fakeReq(), 'write:payments', { actionSummary: () => { throw new Error('boom'); } });
     expect(telemetry?.action_summary).toBeUndefined();
