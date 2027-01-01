@@ -16,7 +16,7 @@
     "test:mongodb": "node --test integration/mongodb-storage.test.js"
   },
   "dependencies": {
-    "js-yaml": "4.3.2",
+    "js-yaml": "4.3.3",
     "jsonwebtoken": "9.0.0"
   },
   "devDependencies": {

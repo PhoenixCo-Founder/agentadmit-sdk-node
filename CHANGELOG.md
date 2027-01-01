@@ -29,6 +29,10 @@
 
 - `Authorization: bearer ag_at_...` with a lower-case scheme was treated as a request without an agent.
 
+### Security
+
+- `js-yaml` 4.3.3 (before: 4.3.2), which fixes GHSA-2xrw-5p2q-h55j (high; a crafted YAML file of about 1 MB could use up the process's memory). The SDK reads only your app's own config file with it.
+
 ## 2.1.0 (2026-12-15)
 
 ### Added
