@@ -673,12 +673,12 @@ app.post('/api/transfers', callerConsent({ requiredScope: 'write:transfers' }), 
 app.get('/api/workouts', callerConsent({ requiredScope: 'read:workouts' }), requireScope('read:workouts'), (req, res) => {
   const ctx = (req as any).agentAdmit;
   if (!presenceVerified(ctx)) {
-    // connection was minted without a presence ceremony
+    // no verified presence ceremony is on record for this connection
   }
 });
 ```
 
-While your app's "Passkey step at grant" setting is Required (the default), every consent session asks for the ceremony, whatever you send. If you set it to "Chosen per consent session", create the session with `"presence": "required"` where you want it. Token generation then fails closed until a user-verified passkey ceremony is completed. `requirePresence()` is strict: connections from servers or sessions that never ran a ceremony report `verified: false` and are rejected.
+While your app's "Passkey step at grant" setting is Required (the default), every consent session asks for the ceremony, whatever you send. If you set it to "Chosen per consent session", create the session with `"presence": "required"` where you want it. Token generation then fails closed until a user-verified passkey ceremony is completed. `requirePresence()` is strict: a connection is rejected unless the verify response reports `verified: true`.
 
 ### Presence gate for embedded token minting
 
@@ -918,7 +918,7 @@ await configureAlerts({
 });
 ```
 
-For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app, like this example, take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 
